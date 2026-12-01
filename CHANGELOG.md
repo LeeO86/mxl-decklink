@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.0.8
 
 - **A slow or silent client no longer holds up `/livez`, `/metrics` and the web UI.** The web server handled one connection at a time: a client that sent nothing held every request for up to 3 s (the liveness probe's timeout), and one that read its reply slowly held them with no limit. Now each connection is served on its own thread (up to 32 at once; more get 503), a reply must be taken within 2 s, and the request handler still runs one request at a time, as before. New smoke step with `tests/integration/slow_client.py`.
+- The Kubernetes example uses the `1.0.8` image.
 
 ## 1.0.7
 
