@@ -200,6 +200,9 @@ import sys
 raise SystemExit(0 if float(sys.argv[1]) > 0 else 1)
 EOF
 
+say "test 2b: a silent client and a client that never reads do not stall /livez and /metrics"
+python3 "$(dirname "$0")/slow_client.py" "$WEB_PORT" 10 / || fail "slow or silent client stalled the web server"
+
 say "test 3: graceful shutdown exits 143 within the grace period"
 kill -TERM "$PID"
 shutdown_ok=1

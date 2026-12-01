@@ -2,6 +2,7 @@
 #include "httpserver.hpp"
 
 #include <cctype>
+#include <chrono>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,9 @@ namespace mxldl::ops
 {
     namespace
     {
+        // Connections served at the same time (one thread each); more get 503 at once.
+        constexpr int kMaxConnections = 32;
+
         char const* statusText(int status)
         {
             switch (status)
@@ -95,6 +99,11 @@ namespace mxldl::ops
         {
             _thread.join();
         }
+        // Connection threads end within the read and send timeouts; they use this object.
+        for (int i = 0; i < 100 && _active.load() > 0; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 
     void HttpServer::acceptLoop()
@@ -112,8 +121,22 @@ namespace mxldl::ops
             {
                 continue;
             }
-            handleConnection(fd);
-            ::close(fd);
+            // Each connection on its own thread: before, one at a time, so a client that sent
+            // nothing held every request for the read timeout, and one that read its reply slowly
+            // held them with no limit.
+            if (_active.load() >= kMaxConnections)
+            {
+                static constexpr char kBusy[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                ::send(fd, kBusy, sizeof(kBusy) - 1, MSG_NOSIGNAL | MSG_DONTWAIT);
+                ::close(fd);
+                continue;
+            }
+            ++_active;
+            std::thread([this, fd] {
+                handleConnection(fd);
+                ::close(fd);
+                --_active;
+            }).detach();
         }
     }
 
@@ -162,10 +185,14 @@ namespace mxldl::ops
 
     void HttpServer::handleConnection(int fd)
     {
-        // Read the request head + body (bounded, with a small timeout).
+        // Read the request head + body (bounded, with a small timeout); a reply that the client does
+        // not take within the send timeout is dropped.
         timeval tv{};
         tv.tv_sec = 3;
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        timeval sendTv{};
+        sendTv.tv_sec = 2;
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTv, sizeof(sendTv));
 
         constexpr std::size_t kMaxRequest = 1 << 20; // config PUTs stay small
         std::string request;
@@ -239,7 +266,10 @@ namespace mxldl::ops
         }
         else
         {
-            resp = _handler(req);
+            {
+                std::lock_guard const lock{_handlerMu}; // only the handler; reading and sending run unlocked
+                resp = _handler(req);
+            }
             if (req.method == "HEAD")
             {
                 resp.body.clear();
