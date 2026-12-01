@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -60,5 +61,7 @@ namespace mxldl::ops
         int _listenFd = -1;
         std::atomic<bool> _running{false};
         std::thread _thread;
+        std::atomic<int> _active{0}; // connections being served right now (one thread each)
+        std::mutex _handlerMu; // the handler runs one request at a time, as before
     };
 }

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.8
+
+- **A slow or silent client no longer holds up `/livez`, `/metrics` and the web UI.** The web server handled one connection at a time: a client that sent nothing held every request for up to 3 s (the liveness probe's timeout), and one that read its reply slowly held them with no limit. Now each connection is served on its own thread (up to 32 at once; more get 503), a reply must be taken within 2 s, and the request handler still runs one request at a time, as before. New smoke step with `tests/integration/slow_client.py`.
+- The Kubernetes example uses the `1.0.8` image.
+
 ## 1.0.7
 
 - **The ANC grain's packets start at byte 6, as MXL stores RFC 8331.** MXL (docs/Architecture.md, `video/smpte291`) keeps the RFC 8331 payload from the Length field on: Length (16 bits), ANC_Count (8), F (2) and reserved (22) are 6 bytes, and the first ANC packet follows at byte 6. The writer padded that header to 8 bytes, so every packet sat 2 bytes late and a reader that follows MXL (mxl-st2110-gateway ANC egress, MXL's `mxl-data-probe`, gst-mxl-rs) read the 2 padding bytes as the start of the first packet. The padding is gone; each packet is still padded to a multiple of 32 bits (RFC 8331 `word_align`), now counted from the packet's own start. Length counts the bytes after the 6-byte header. The F bits are unchanged. The decoder (tests) reads the new layout.
