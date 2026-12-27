@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <filesystem>
 
+#include "mxlbridge/domainscan.hpp"
 #include "util/uuid.hpp"
 
 namespace mxldl::nmosroute
@@ -47,18 +48,27 @@ namespace mxldl::nmosroute
             }
             return nullptr;
         }
+    }
 
-        DomainBinding const* findDomain(std::vector<DomainBinding> const& domains, std::string const& id)
+    DomainBinding const* findDomain(std::vector<DomainBinding> const& domains, std::string const& id, std::optional<std::string> const& flowId)
+    {
+        DomainBinding const* best = nullptr;
+        std::optional<std::uint64_t> bestHead;
+        for (auto const& d : domains)
         {
-            for (auto const& d : domains)
+            if (d.id != id)
             {
-                if (d.id == id)
-                {
-                    return &d;
-                }
+                continue;
             }
-            return nullptr;
+            // An empty optional is less than any head.
+            auto const head = flowId ? mxlbridge::flowHead(d.path, *flowId) : std::nullopt;
+            if (best == nullptr || head > bestHead)
+            {
+                best = &d;
+                bestHead = head;
+            }
         }
+        return best;
     }
 
     std::string stableId(std::uint32_t cardPersistentId, std::string const& name)
@@ -154,7 +164,7 @@ namespace mxldl::nmosroute
             return "channel " + std::to_string(leg->channelIndex) + " is no longer configured";
         }
 
-        auto const* domain = findDomain(domains, activation.domainId);
+        auto const* domain = findDomain(domains, activation.domainId, leg->sender ? std::nullopt : activation.flowId);
         if (activation.masterEnable && domain == nullptr)
         {
             return "mxl_domain_id " + activation.domainId + " is not a domain mounted in this process";
@@ -232,6 +242,7 @@ namespace mxldl::nmosroute
             if (leg->kind == LegKind::Video)
             {
                 updated.readerDomainPath = path;
+                updated.readerDomainId = activation.domainId;
             }
             else
             {
@@ -240,6 +251,7 @@ namespace mxldl::nmosroute
                     if (af.index == leg->audioIndex)
                     {
                         af.readerDomainPath = path;
+                        af.readerDomainId = activation.domainId;
                     }
                 }
             }
@@ -273,6 +285,7 @@ namespace mxldl::nmosroute
                 ch.videoFlowId = now->videoFlowId;
                 ch.videoMxlActive = now->videoMxlActive;
                 ch.readerDomainPath = now->readerDomainPath;
+                ch.readerDomainId = now->readerDomainId;
             }
             if (ch.ancFlowId == old->ancFlowId && ch.ancMxlActive == old->ancMxlActive)
             {
@@ -288,6 +301,7 @@ namespace mxldl::nmosroute
                     af.flowId = nowAf->flowId;
                     af.mxlActive = nowAf->mxlActive;
                     af.readerDomainPath = nowAf->readerDomainPath;
+                    af.readerDomainId = nowAf->readerDomainId;
                 }
             }
         }

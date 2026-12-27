@@ -33,6 +33,10 @@ namespace mxldl::nmosnode
         /// True after the Registration API has accepted this node.
         [[nodiscard]] bool registered() const;
 
+        /// True once the node has been registered since the start, also when
+        /// the registry was lost later.
+        [[nodiscard]] bool registeredOnce() const;
+
         /// Removes node resources so nmos-cpp sends Registration DELETEs, then stops.
         void stop();
 

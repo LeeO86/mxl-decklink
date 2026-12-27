@@ -153,6 +153,36 @@ PY
 
 say "Node API v1.3 and Connection API v1.2 answered"
 
+# A PATCH that cannot be applied is refused, and /active does not change.
+python3 - "$NMOS_PORT" <<'PY' || fail "an unusable PATCH was not refused"
+import json, sys, urllib.error, urllib.request
+base = f"http://127.0.0.1:{sys.argv[1]}"
+def get(path):
+    with urllib.request.urlopen(base + path, timeout=3) as resp:
+        return json.load(resp)
+def refused(kind, rid, params):
+    path = f"/x-nmos/connection/v1.2/single/{kind}/{rid}"
+    before = get(path + "/active")
+    req = urllib.request.Request(base + path + "/staged", method="PATCH", headers={"Content-Type": "application/json"},
+                                 data=json.dumps({"master_enable": True, "activation": {"mode": "activate_immediate"},
+                                                  "transport_params": [params]}).encode())
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        raise SystemExit(f"{kind} {params}: accepted")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode()
+        assert exc.code == 400, (exc.code, body)
+        print("refused:", json.loads(body).get("debug") or body)
+    assert get(path + "/active") == before, "/active changed"
+video = next(r for r in get("/x-nmos/node/v1.3/receivers") if r["format"].endswith("video"))
+sender = next(s for s in get("/x-nmos/node/v1.3/senders") if "Video" in s["label"])
+gone = "deadbeef-0000-4000-8000-000000000000"
+refused("receivers", video["id"], {"mxl_domain_id": gone, "mxl_flow_id": "5fbec3b1-1b0f-417d-9059-8b94a47197ed"})
+refused("receivers", video["id"], {"mxl_flow_id": None})
+refused("senders", sender["id"], {"mxl_domain_id": gone})
+PY
+say "unusable PATCHes are refused with 400"
+
 # IS-05: the output's audio from the other domain, its video parked.
 python3 - "$NMOS_PORT" "$OTHER_ID" <<'PY' || fail "IS-05 activation of the output receivers failed"
 import json, sys, urllib.request
@@ -184,8 +214,15 @@ until [[ $(grep -c '"event":"nmos_connection_saved"' "$LOG") -ge 2 ]]; do
 done
 [[ -f "$CONFIG/state/connections.json" ]] || fail "no $CONFIG/state/connections.json"
 say "activations saved to state/connections.json; restarting"
+resource_ids() {
+    for kind in self devices sources senders receivers; do
+        curl -s "http://127.0.0.1:${NMOS_PORT}/x-nmos/node/v1.3/$kind"
+    done | grep -oE '"id": *"[0-9a-f-]{36}"' | sort
+}
+IDS=$(resource_ids)
 stop_node
 start_node
+[[ -n "$IDS" && "$(resource_ids)" == "$IDS" ]] || fail "other NMOS ids after a restart"
 
 python3 - "$NMOS_PORT" "$OTHER_ID" <<'PY' || fail "the IS-05 routes were not restored after the restart"
 import json, sys, time, urllib.request

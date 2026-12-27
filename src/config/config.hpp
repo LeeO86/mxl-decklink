@@ -89,6 +89,7 @@ namespace mxldl::config
         /// receiver). Empty means the process domain. Each receiver has its
         /// own: video and audio of one output may come from different domains.
         std::string readerDomainPath;
+        std::string readerDomainId; // its domain id, to find the flow in another directory with this id
 
         bool operator==(AudioFlowConfig const&) const = default;
     };
@@ -119,6 +120,7 @@ namespace mxldl::config
         /// receiver). Empty means the process domain. Audio flows carry their
         /// own (AudioFlowConfig::readerDomainPath).
         std::string readerDomainPath;
+        std::string readerDomainId; // as AudioFlowConfig::readerDomainId
         std::string videoFlowLabel; // defaulted at validation
         std::string groupHint;
         std::optional<util::Uuid> deviceId;

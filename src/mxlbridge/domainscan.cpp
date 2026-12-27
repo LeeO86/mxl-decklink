@@ -13,6 +13,7 @@
 
 #include <mxl/flowinfo.h>
 #include <mxl/mxl.h>
+#include <mxl/time.h>
 
 #include "util/logging.hpp"
 #include "util/uuid.hpp"
@@ -288,6 +289,47 @@ namespace mxldl::mxlbridge
             out.push_back(std::move(flow));
         }
         return out;
+    }
+
+    std::optional<std::uint64_t> flowHead(std::string const& domainPath, std::string const& flowId)
+    {
+        auto const info = readFlowInfo(fs::path(domainPath) / (flowId + kFlowSuffix) / "data");
+        if (!info)
+        {
+            return std::nullopt;
+        }
+        return info->runtime.headIndex == MXL_UNDEFINED_INDEX ? 0 : info->runtime.headIndex;
+    }
+
+    bool flowIsLive(std::string const& domainPath, std::string const& flowId)
+    {
+        auto const info = readFlowInfo(fs::path(domainPath) / (flowId + kFlowSuffix) / "data");
+        return info && info->runtime.headIndex != MXL_UNDEFINED_INDEX &&
+               ::mxlIndexToTimestamp(&info->config.common.grainRate, info->runtime.headIndex) + 500'000'000ULL > ::mxlGetTime();
+    }
+
+    std::optional<std::string> removeOutputDomain(std::string const& domainPath, std::string const& id)
+    {
+        fs::path const dir(domainPath);
+        auto const def = readJsonObject(dir / kDomainDefFile);
+        if (!def || getString(*def, "id") != id)
+        {
+            return "domain_def.json no longer has the id " + id;
+        }
+        std::error_code ec;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        {
+            std::error_code missing;
+            if (fs::exists(it->path() / kDomainDefFile, missing))
+            {
+                return "it contains another domain: " + it->path().string();
+            }
+        }
+        if (!ec)
+        {
+            fs::remove_all(dir, ec);
+        }
+        return ec ? std::optional<std::string>(ec.message()) : std::nullopt;
     }
 
     bool pathIsUnderRoot(std::string const& path, std::string const& root)

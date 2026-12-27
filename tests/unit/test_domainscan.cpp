@@ -122,6 +122,23 @@ TEST_CASE("flow listing parses descriptors and reports inactive flows")
     CHECK(audio.rateNumerator == 48000);
 }
 
+TEST_CASE("clean-up removes only the own domain")
+{
+    TempRoot root;
+    std::string const own = "11111111-1111-4111-8111-111111111111";
+    std::string const def = "{\"id\":\"" + own + "\"}";
+    auto const dir = root.path / "dom";
+    write(dir / "domain_def.json", "{\"id\":\"22222222-2222-4222-8222-222222222222\"}");
+    CHECK(removeOutputDomain(dir.string(), own)); // somebody else's by now
+    write(dir / "domain_def.json", def);
+    write(dir / "inner" / "domain_def.json", "{}");
+    CHECK(removeOutputDomain(dir.string(), own)); // holds another domain
+    CHECK(fs::exists(dir / "inner" / "domain_def.json"));
+    fs::remove(dir / "inner" / "domain_def.json");
+    CHECK_FALSE(removeOutputDomain(dir.string(), own));
+    CHECK_FALSE(fs::exists(dir));
+}
+
 TEST_CASE("domain creation writes markers and enforces containment (§7.6)")
 {
     TempRoot root;

@@ -38,6 +38,11 @@ namespace mxldl::nmosroute
         std::string path;
     };
 
+    /// The domain `id`. An origin and its mirror can both be mounted with one
+    /// id: then the one with the newest data of the flow, else the first.
+    [[nodiscard]] DomainBinding const* findDomain(std::vector<DomainBinding> const& domains, std::string const& id,
+        std::optional<std::string> const& flowId = std::nullopt);
+
     struct Activation
     {
         std::string legId;

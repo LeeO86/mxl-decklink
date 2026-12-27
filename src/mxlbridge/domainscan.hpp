@@ -56,6 +56,15 @@ namespace mxldl::mxlbridge
     /// Lists the flows of one domain directory.
     std::vector<FlowSummary> listFlows(std::string const& domainPath);
 
+    /// Newest grain or sample index of a flow in `domainPath`, from its header
+    /// (0 = nothing written yet). nullopt when the flow is not there.
+    std::optional<std::uint64_t> flowHead(std::string const& domainPath, std::string const& flowId);
+
+    /// True when the newest grain or sample of the flow is less than 500 ms
+    /// old. The files of a killed writer stay, so that the directory exists
+    /// says nothing.
+    bool flowIsLive(std::string const& domainPath, std::string const& flowId);
+
     struct CreateDomainRequest
     {
         std::string path; // absolute, must be contained in the scan root
@@ -90,6 +99,11 @@ namespace mxldl::mxlbridge
     /// domain_def.json. Throws std::runtime_error. A message starting with
     /// "domain_id_mismatch:" means the configured id does not match the file.
     [[nodiscard]] std::string adoptOutputDomain(OutputDomainSpec const& spec);
+
+    /// Removes the own output domain at a clean stop. Reads the id again first:
+    /// a directory that now has another id, or holds another domain, stays.
+    /// Returns why it was not removed.
+    [[nodiscard]] std::optional<std::string> removeOutputDomain(std::string const& domainPath, std::string const& id);
 
     /// Reads `domain_def.json` in `domainPath`. When the file is missing, writes
     /// one with a path-stable UUID (BCP-007-03 domain identity). Does not rewrite
