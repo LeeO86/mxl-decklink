@@ -68,10 +68,8 @@ services:
       #   docker run --rm -v "$PWD/mxl-decklink-config:/config" busybox \
       #     chown -R 1000:1000 /config
       - ./mxl-decklink-config:/config
-    # §5.3: only needed with RT_SCHED=true
-    cap_add:
-      - SYS_NICE
-      - IPC_LOCK
+    cap_drop:
+      - ALL # none is needed (§5.3)
     ports:
       # Consolidated HTTP port (§7.1): web UI, /api, /livez /readyz /statusz, /metrics.
       # Protected operations networks only — the UI is unauthenticated (§7.5.5).
@@ -90,8 +88,6 @@ services:
       MXL_DECKLINK_CARD_PROFILE: "two-half-duplex"
       MXL_DOMAIN_PATH: /Volumes/mxl/mxl
       MXL_TIMESTAMP_SOURCE: hardware
-      RT_SCHED: "true"
-      MXL_REALTIME_PRIORITY: "50"
       MXL_HEALTH_MIN_HEALTHY_CHANNELS: "2"
       LOG_LEVEL: info
       LOG_FORMAT: json

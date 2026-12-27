@@ -348,14 +348,14 @@ TEST_CASE("platform setting aliases and NMOS defaults")
     CHECK_FALSE(defaults.cleanupOnExit);
 
     vars = minimalMultiChannel();
-    vars["NMOS_TAGS"] = R"({"urn:x-srf:production":["sport-sa"],"urn:x-srf:function":["decklink"]})";
-    vars["NMOS_SEED"] = "sport-sa-decklink";
+    vars["NMOS_TAGS"] = R"({"urn:x-example:production":["studio-1"],"urn:x-example:function":["decklink"]})";
+    vars["NMOS_SEED"] = "studio-1-decklink";
     vars["NMOS_HOST_ADDRESS"] = "10.1.2.3";
     vars["NMOS_DNS_SD"] = "false";
     auto const tagged = config::loadConfig(envOf(vars));
-    CHECK(tagged.nmosSeed == "sport-sa-decklink");
+    CHECK(tagged.nmosSeed == "studio-1-decklink");
     CHECK(tagged.nmosHostAddress == "10.1.2.3");
-    CHECK(tagged.nmosTags.at("urn:x-srf:production") == std::vector<std::string>{"sport-sa"});
+    CHECK(tagged.nmosTags.at("urn:x-example:production") == std::vector<std::string>{"studio-1"});
 
     vars["NMOS_HOST_ADDRESS"] = "decklink.example";
     CHECK_THROWS_AS(config::loadConfig(envOf(vars)), config::ConfigError);

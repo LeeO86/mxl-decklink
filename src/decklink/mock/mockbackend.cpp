@@ -163,7 +163,7 @@ namespace mxldl::dl
             std::atomic<std::uint32_t> currentModeBmd{0};
             std::atomic<bool> capturing{false};
             std::atomic<bool> playing{false};
-            // SDI output signalling: the driver default of the card on small
+            // SDI output signalling: the driver default of a tested card
             // (Level B, dual link) until a channel sets it.
             std::atomic<bool> levelA{false};
             std::atomic<bool> singleLink{false};

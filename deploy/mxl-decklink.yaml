@@ -51,8 +51,7 @@ spec:
             supplementalGroups: [1000, 44] # 1000 owns the MXL tmpfs; 44 is video for DeckLink nodes
             allowPrivilegeEscalation: false
             capabilities:
-              drop: ["ALL"]
-              add: ["SYS_NICE", "IPC_LOCK"] # §6.4: RT_SCHED=true
+              drop: ["ALL"] # none is needed (§5.3)
           env:
             - name: MXL_DECKLINK_CARD_ID
               value: "0xa1b2c3d4"
@@ -70,8 +69,6 @@ spec:
               value: /Volumes/mxl
             - name: MXL_TIMESTAMP_SOURCE
               value: hardware
-            - name: RT_SCHED
-              value: "true"
             - name: MXL_HEALTH_MIN_HEALTHY_CHANNELS
               value: "1"
             # Channels: 4 in + 4 out (Quad 2 four-half-duplex example);
@@ -121,13 +118,13 @@ spec:
             - name: NMOS_DNS_SD
               value: "false"
             - name: NMOS_SEED
-              value: sport-sa-decklink
+              value: studio-1-decklink
             - name: NMOS_LABEL
               value: decklink
             - name: NMOS_TAGS
-              value: '{"urn:x-srf:production":["sport-sa"],"urn:x-srf:function":["decklink"]}'
+              value: '{"urn:x-example:production":["studio-1"]}'
             - name: NMOS_REGISTRY_ADDRESS
-              value: nmos-registry.mxl.svc
+              value: 192.0.2.10
             - name: NMOS_REGISTRY_PORT
               value: "3210"
             - name: NMOS_QUERY_PORT
