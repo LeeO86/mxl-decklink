@@ -109,6 +109,7 @@ add_library(mxl-decklink-core STATIC
     src/config/schema.cpp
     src/config/store.cpp
     src/config/videomodes.cpp
+    src/util/atomicfile.cpp
     src/util/logging.cpp
     src/util/taiclock.cpp
     src/util/v210.cpp
