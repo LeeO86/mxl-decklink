@@ -1,5 +1,9 @@
 name: Container
 
+# main -> nightly-dev + git-<sha7>. A vX.Y.Z tag -> X.Y.Z / X.Y / X, then the
+# GitHub release with the CHANGELOG section, the image digest and the
+# Kubernetes example. A published X.Y.Z image is never pushed again.
+
 on:
   push:
     branches: [main]
@@ -20,8 +24,15 @@ jobs:
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      image: ${{ steps.image.outputs.name }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Image name (GHCR needs lower case)
+        id: image
+        run: echo "name=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -33,11 +44,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Image version
+        id: version
+        # A v* tag must match the version of the binary, have a CHANGELOG
+        # section, and be named by the attached deploy file.
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "version=nightly-dev" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag="${GITHUB_REF#refs/tags/v}"
+          cmake="$(sed -n 's/^ *VERSION \([0-9.]*\)$/\1/p' CMakeLists.txt | head -1)"
+          header="$(sed -n 's/.*kVersion = "\(.*\)";/\1/p' src/version.hpp)"
+          if ! [[ "$tag" == "$cmake" && "$tag" == "$header" ]]; then
+            echo "::error::tag v$tag does not match CMakeLists.txt ($cmake) and src/version.hpp ($header)"
+            exit 1
+          fi
+          grep -qxF "## ${tag}" CHANGELOG.md || { echo "::error file=CHANGELOG.md::no section '## ${tag}'"; exit 1; }
+          grep -qF "image: ${IMAGE}:${tag}" deploy/mxl-decklink.yaml || { echo "::error file=deploy/mxl-decklink.yaml::does not use ${IMAGE}:${tag}"; exit 1; }
+          if docker buildx imagetools inspect "${IMAGE}:${tag}" >/dev/null 2>&1; then
+            echo "::error::${IMAGE}:${tag} already exists; a release tag is never moved (tag a new version instead)"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
       - name: Compute image tags
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ steps.image.outputs.name }}
           # Releases (v* tags) → X.Y.Z / X.Y / X. Pushes to main also get
           # nightly-dev and git-<sha7>. `latest` is not published (it would move).
           tags: |
@@ -54,8 +91,10 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
 
       - name: Build and push
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -73,3 +112,35 @@ jobs:
           # the GHA layer cache keeps repeat builds fast.
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-and-push
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          IMAGE: ${{ needs.build-and-push.outputs.image }}
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          awk -v h="## ${version}" '$0 == h { on = 1; next } on && /^## / { exit } on { print }' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error file=CHANGELOG.md::section '## ${version}' is empty"
+            exit 1
+          fi
+          # shellcheck disable=SC2016
+          printf '\n## Image\n\n```\n%s:%s\n%s@%s\n```\n' "$IMAGE" "$version" "$IMAGE" "$DIGEST" >> notes.md
+          echo "${IMAGE}@${DIGEST}" > image-digest.txt
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md "${flags[@]}" image-digest.txt deploy/mxl-decklink.yaml
