@@ -16,6 +16,8 @@ and output channels (`MXL → DeckLink`) in any combination. See
 [`IMPLEMENTATION_PLAN.md`](IMPLEMENTATION_PLAN.md) for how this codebase maps
 onto it (including the few places where the implementation follows the actual
 MXL v1.1 API rather than the spec's paraphrase of it).
+[`docs/contract-conformance.md`](docs/contract-conformance.md) lists how it
+meets the contract for MXL media functions, with the open gaps.
 
 ## Feature summary
 
@@ -160,6 +162,27 @@ whose domain or flow is not there yet waits for it; a saved route that is no
 longer valid comes up with `master_enable` false (log
 `restored_activation_disabled`). Spec §7.7.
 
+### What an instance writes and needs
+
+Each input writes one `video/v210` flow (`video/v210a` with fill and key), one
+`audio/float32` flow per `CHx_AFn_` block and, with `CHx_VIDEO_ANC_ENABLE`, one
+`video/smpte291` flow. Outputs write nothing. MXL keeps the history of the
+output domain (`options.json`, `MXL_HISTORY_DURATION_MS`; 200 ms without it) in
+shared memory, which counts towards the memory of this container: about 55 MB
+per input at 1080p50 (10 grains of 5.5 MB), 220 MB at 2160p50; audio is under
+1 MB per flow. SPECIFICATION §6.3 has CPU and memory per card (estimates, not
+measured). No GPU is used. `/tmp` is not written.
+
+An input with `CHx_VIDEO_MODE=auto` that sees another format writes new flows
+with new ids; receivers of the old flow must be connected again. Any other
+setting of the format (`CHx_VIDEO_MODE`, `CHx_AFn_CHANNEL_COUNT`) keeps the ids
+of the configuration: set a new flow id together with it.
+
+State files: `mxl-decklink.json` and `state/connections.json` in `CONFIG_DIR`.
+
+Sender and receiver labels are `<CHx_LABEL> Video`, `<CHx_LABEL> Audio` and
+`<CHx_LABEL> Data`. Planned connections use them, so keep `CHx_LABEL` stable.
+
 ### Exit codes
 
 | Code | When |
@@ -193,7 +216,7 @@ CI publishes the container to GitHub Container Registry
 
 | Tag | Meaning |
 |---|---|
-| `1.2.3`, `1.2`, `1`, `latest` | releases (git tags `v*.*.*`) |
+| `1.2.3`, `1.2`, `1` | releases (git tags `v*.*.*`) |
 | `nightly-dev` | latest build from `main` |
 | `git-<sha>` | every published build, for pinning |
 
@@ -368,7 +391,7 @@ Host: Ubuntu 24.04, kernel 6.8, Desktop Video 16.1 (API 16.1, `hostmount`), 2× 
 - Channels: three 1080p50 inputs (sub-devices 0, 2, 7, format detection, 16 DeckLink audio channels, one stereo flow, ANC) and one 1080p50 output (sub-device 1) fed by mxl-test-player through IS-05 (video and 16-channel audio).
 - 3 minutes: 9003 frames per channel (50.0 fps), 0 dropped, 0 late output frames, output reader lag 0. `grain_commit_latency_seconds` mean 1.27 ms, p95 at or below 2.5 ms (`MXL_TIMESTAMP_SOURCE=hardware`). Process 0.62 cores and 1.5 GB RSS.
 - The card was not locked to PTP (`reference_locked: false` on every sub-device). The 2110 inputs dropped together every 20–35 s during part of the run (all three `signal_lost` at the same time), and the hardware clock drifted about 5 ms per minute against TAI.
-- Spec §3.6 says loss of PTP lock on the IP 100G degrades readiness and sets `mxl_ptp_locked=0`. Neither exists: input channels stay `healthy`, `/readyz` stays 200, and there is no PTP metric. Open.
+- Loss of PTP lock on the IP 100G is not shown (spec §3.6): input channels stay `healthy` and there is no PTP metric. Open.
 - An output channel whose `CHx_MXL_VIDEO_FLOW_ID` is set in the environment only finds that flow in this function's own domain (`mxlCreateFlowReader` status 2 for a flow of another domain). Route outputs with IS-05; then the flow is found under `MXL_DOMAIN_SCAN_PATH`.
 
 ## License
