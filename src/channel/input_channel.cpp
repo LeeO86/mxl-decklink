@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "input_channel.hpp"
 
+#include <algorithm>
 #include <chrono>
 
 #include <mxl/time.h>
 
+#include "util/audioconv.hpp"
 #include "util/interlace.hpp"
 #include "util/logging.hpp"
 #include "util/threading.hpp"
@@ -60,6 +62,7 @@ namespace mxldl::channel
         _grainsCommitted = &metrics.counter("mxl_decklink_grains_committed_total", "MXL grains committed", labels);
         _grainsWrittenBytes = &metrics.counter("mxl_decklink_grains_written_bytes_total", "Bytes written into MXL grains", labels);
         _stateGauge = &metrics.gauge("mxl_decklink_channel_state", "Channel state (0=init 1=healthy 2=degraded 3=failed)", labels);
+        _realtimeActive = &metrics.gauge("mxl_decklink_realtime_active", "The channel's supervisor thread runs with real-time scheduling (0/1)", labels);
         _signalLockGauge = &metrics.gauge("mxl_decklink_signal_lock", "Input signal lock (0/1)", labels);
         _headIndexGauge = &metrics.gauge("mxl_decklink_ringbuffer_head_index", "Last committed grain index", labels);
         _flowWriterActive = &metrics.gauge("mxl_decklink_flow_writer_active", "Flow writer active (0/1)", labels);
@@ -96,13 +99,16 @@ namespace mxldl::channel
         _running.store(true);
         _supervisor = std::thread([this] {
             util::setThreadName("in-ch" + std::to_string(_cfg.index));
-            if (_globalCfg.rtSched)
+            bool realtime = _globalCfg.rtSched;
+            if (realtime)
             {
                 if (auto const err = util::setRealtimePriority(_globalCfg.realtimePriority))
                 {
+                    realtime = false;
                     log::warn("rt_priority_failed", {{"channel_index", _cfg.index}, {"details", *err}});
                 }
             }
+            _realtimeActive->set(realtime ? 1 : 0);
             if (_globalCfg.cpuPinList)
             {
                 if (auto const err = util::pinToCpus(*_globalCfg.cpuPinList))
@@ -283,6 +289,7 @@ namespace mxldl::channel
 
             _audioIndexValid = false;
             _streamingUp.store(true);
+            _status.flowsReady.store(true);
             setState(State::Healthy);
             log::info("input_channel_started",
                 {
@@ -375,7 +382,9 @@ namespace mxldl::channel
                 AudioFlowWriter slot;
                 slot.cfg = afCfg;
                 slot.flowId = id;
-                slot.writer = std::make_unique<mxlbridge::AudioWriter>(_domain, ap, _cfg.commitBatchHintAudio);
+                // One DeckLink packet, a frame's worth of samples, is one commit.
+                slot.writer = std::make_unique<mxlbridge::AudioWriter>(_domain, ap,
+                    std::max(_cfg.commitBatchHintAudio, static_cast<int>(util::maxAudioSamplesPerFrame({mode.rateNumerator, mode.rateDenominator}))));
                 _audioFlows.push_back(std::move(slot));
             }
         }
@@ -660,7 +669,14 @@ namespace mxldl::channel
 
         // §3.8: release writers, grace period, then a new flow UUID.
         destroyWriters();
-        std::this_thread::sleep_for(kFormatChangeGrace);
+        for (auto const until = std::chrono::steady_clock::now() + kFormatChangeGrace; std::chrono::steady_clock::now() < until;)
+        {
+            if (!_running.load())
+            {
+                return; // a stop does not wait for the grace period
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
 
         ++_formatChangeCounter;
         auto const signature = fc.newMode.name + "#" + std::to_string(_formatChangeCounter);

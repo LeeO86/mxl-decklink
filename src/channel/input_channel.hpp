@@ -132,6 +132,7 @@ namespace mxldl::channel
         ops::Counter* _grainsCommitted = nullptr;
         ops::Counter* _grainsWrittenBytes = nullptr;
         ops::Gauge* _stateGauge = nullptr;
+        ops::Gauge* _realtimeActive = nullptr;
         ops::Gauge* _signalLockGauge = nullptr;
         ops::Gauge* _headIndexGauge = nullptr;
         ops::Gauge* _flowWriterActive = nullptr;

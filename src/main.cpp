@@ -31,6 +31,7 @@
 #include "ops/metrics.hpp"
 #include "ops/webapi.hpp"
 #include "util/logging.hpp"
+#include "util/taiclock.hpp"
 #include "version.hpp"
 #ifdef MXL_DECKLINK_NMOS
 #include "nmos/node.hpp"
@@ -129,7 +130,10 @@ namespace
                 });
             if (attempt < cfg.startupMaxRetries)
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(backoffMs));
+                for (std::uint64_t waited = 0; waited < backoffMs && g_signalReceived.load() == 0; waited += 50)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
                 backoffMs = backoffMs * 2 > 30000 ? 30000 : backoffMs * 2;
             }
         }
@@ -198,6 +202,16 @@ int main()
             {"legacy_mode", cfg.legacyMode},
             {"backend", cfg.backend},
         });
+
+    if (!mxldl::util::timingTrusted())
+    {
+        mxldl::log::error("timing_untrusted",
+            {
+                {"tai_utc_offset_s", mxldl::util::hostTaiOffset()},
+                {"expected_s", mxldl::util::kTaiMinusUtc},
+                {"details", "the host's CLOCK_TAI is wrong (no time service?): grains get wrong times"},
+            });
+    }
 
     ::signal(SIGTERM, signalHandler);
     ::signal(SIGINT, signalHandler);
@@ -287,6 +301,9 @@ int main()
         // §3.10 steps 5–9 run per channel inside the channel supervisors
         // (channel-level failures never end the process, §3.7).
         mxldl::ops::Registry metrics;
+        metrics.gauge("mxl_decklink_info", "Build information (always 1)",
+                   {{"backend", cfg.backend}, {"mxl_version", mxlVersion.full != nullptr ? mxlVersion.full : "?"}, {"version", mxldl::kVersion}})
+            .set(1);
         mxldl::channel::ChannelManager channels(cfg, *card, *domain, metrics);
 
         mxldl::ops::HealthService health(cfg, channels, metrics);
@@ -296,12 +313,16 @@ int main()
 #endif
         if (registrationRequired)
         {
-            health.setReadyGate([&] {
+            health.setRegistration([&] {
+                mxldl::ops::HealthService::Registration r;
 #ifdef MXL_DECKLINK_NMOS
-                return nmosNode && nmosNode->registered();
-#else
-                return false;
+                if (nmosNode)
+                {
+                    r.now = nmosNode->registered();
+                    r.once = nmosNode->registeredOnce();
+                }
 #endif
+                return r;
             });
         }
 
@@ -450,11 +471,9 @@ int main()
             }
             else
             {
-                std::error_code ec;
-                std::filesystem::remove_all(domainPath, ec);
-                if (ec)
+                if (auto const err = mxldl::mxlbridge::removeOutputDomain(domainPath, cfg.outputDomainId))
                 {
-                    mxldl::log::error("mxl_cleanup_failed", {{"path", domainPath}, {"details", ec.message()}});
+                    mxldl::log::error("mxl_cleanup_failed", {{"path", domainPath}, {"details", *err}});
                 }
                 else
                 {

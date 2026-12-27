@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -102,6 +103,11 @@ namespace mxldl::channel
         /// Supervisor thread: release the invalid readers and open them again
         /// for the same flow ids.
         void reopenInvalidReaders();
+        /// Supervisor thread: after 1 s without a signal, and then every
+        /// second, looks for the flow in the other directories with the same
+        /// domain id (an origin and its mirror) and goes on with the one where
+        /// it is written now (§2.4).
+        void followLiveFlows();
         void waitForWork(std::chrono::milliseconds timeout);
         /// Supervisor: logs once per bring-up how the card's playback clock
         /// steps (stream_time_granularity).
@@ -140,6 +146,9 @@ namespace mxldl::channel
         /// function's domain), created on first use and kept for the life of
         /// the channel.
         [[nodiscard]] mxlbridge::Domain& readerDomain(std::string const& legDomainPath);
+        /// The directory a leg is read from: the one of its activation, or
+        /// the one followLiveFlows() found since.
+        [[nodiscard]] std::string readerPath(std::string const& legDomainPath, std::string const& domainId, util::Uuid const& flowId) const;
 
         config::Config const& _globalCfg;
         config::ChannelConfig _cfg;
@@ -213,6 +222,10 @@ namespace mxldl::channel
         bool _sourceUnavailable = false; // the last bring-up failed because of the source; supervisor thread only
         bool _reopenDegraded = false; // supervisor thread only
 
+        // followLiveFlows(), supervisor thread only.
+        std::uint64_t _nextLookNs = 0;
+        std::map<std::pair<std::string, std::string>, std::string> _foundPaths; // by domain id and flow id
+
         // Source stalls (§2.4): flags under _callbackMutex, clock atomics for
         // the supervisor.
         bool _videoStalled = false;
@@ -278,6 +291,7 @@ namespace mxldl::channel
         ops::Counter* _stallsVideo = nullptr;
         ops::Counter* _stallsAudio = nullptr;
         ops::Gauge* _stateGauge = nullptr;
+        ops::Gauge* _realtimeActive = nullptr;
         ops::Gauge* _bufferedVideoGauge = nullptr;
         ops::Gauge* _bufferedAudioGauge = nullptr;
         ops::Gauge* _readerLagGauge = nullptr;

@@ -38,6 +38,9 @@ namespace mxldl::channel
     struct Status
     {
         std::atomic<State> state{State::Init};
+        /// Set for good once the channel has its MXL flows (§7.1). Outputs
+        /// write none: always true.
+        std::atomic<bool> flowsReady{false};
         std::atomic<std::uint64_t> lastFrameTaiNs{0};
         std::atomic<bool> signalLocked{false};
         std::atomic<std::uint64_t> framesTotal{0};

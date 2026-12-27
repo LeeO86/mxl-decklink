@@ -61,6 +61,7 @@ namespace mxldl::channel
         {
             config::ChannelConfig cfg;
             State state = State::Init;
+            bool flowsReady = false;
             bool signalLocked = false;
             std::uint64_t lastFrameTaiNs = 0;
             std::uint64_t framesTotal = 0;
@@ -77,7 +78,9 @@ namespace mxldl::channel
         };
 
         [[nodiscard]] std::vector<ChannelView> channels() const;
-        [[nodiscard]] int healthyCount() const;
+        /// Channels that count for /readyz (§7.1): with their MXL flows,
+        /// whatever the signal or the source does.
+        [[nodiscard]] int readyCount() const;
         [[nodiscard]] std::size_t totalCount() const;
 
     private:

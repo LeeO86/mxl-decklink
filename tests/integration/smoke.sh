@@ -223,7 +223,7 @@ fi
 PID=""
 
 # ---------------------------------------------------------------------------
-say "test 4: signal loss degrades /readyz without killing the process"
+say "test 4: signal loss degrades the channel; /readyz stays 200 (it does not wait for a signal)"
 rm -rf "$DOMAIN"; DOMAIN=$(mktemp -d /dev/shm/mxl-smoke.XXXXXX)
 LOG2="/tmp/mxl-smoke-loss-$$.log"
 common_env \
@@ -236,28 +236,20 @@ PID=$!
 wait_for_readyz 30 || fail "signal-loss run: /readyz did not reach 200"
 
 # The outage starts after 3 s (150 frames at 50 fps) and lasts 3 s.
-degraded=0
-deadline=$(( $(date +%s) + 10 ))
-while (( $(date +%s) < deadline )); do
-    if [[ "$(http_code /readyz)" == "503" ]]; then
-        degraded=1
-        break
-    fi
-    sleep 0.2
+for state in degraded healthy; do
+    seen=0
+    deadline=$(( $(date +%s) + 12 ))
+    while (( $(date +%s) < deadline )); do
+        [[ "$(http_code /readyz)" == "200" ]] || fail "/readyz is not 200 while the signal is lost"
+        if [[ "$(statusz_field smoke-in state)" == "$state" ]]; then
+            seen=1
+            break
+        fi
+        sleep 0.2
+    done
+    (( seen == 1 )) || fail "the input did not become $state"
 done
-(( degraded == 1 )) || fail "/readyz never degraded to 503 during signal loss"
 kill -0 "$PID" 2>/dev/null || fail "process died during signal loss"
-
-recovered=0
-deadline=$(( $(date +%s) + 15 ))
-while (( $(date +%s) < deadline )); do
-    if [[ "$(http_code /readyz)" == "200" ]]; then
-        recovered=1
-        break
-    fi
-    sleep 0.2
-done
-(( recovered == 1 )) || fail "/readyz did not recover to 200 after signal returned"
 grep -q '"event":"signal_lost"' "$LOG2" || fail "signal_lost event not logged"
 
 kill -TERM "$PID" 2>/dev/null
@@ -305,7 +297,8 @@ if [[ -z "$new_flow" ]]; then
 else
     say "flow replaced: 5fbec3b1-… → $new_flow"
 fi
-wait_for_readyz 15 || fail "format-change run: channel did not return to healthy"
+[[ "$(statusz_field smoke-fc state)" == "healthy" ]] || sleep 1
+[[ "$(statusz_field smoke-fc state)" == "healthy" ]] || fail "format-change run: channel did not return to healthy"
 grep -q '"event":"video_flow_replaced"' "$LOG3" || fail "video_flow_replaced event not logged"
 
 kill -TERM "$PID" 2>/dev/null

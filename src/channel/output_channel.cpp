@@ -8,6 +8,7 @@
 
 #include <mxl/time.h>
 
+#include "mxlbridge/domainscan.hpp"
 #include "util/audioconv.hpp"
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
@@ -128,6 +129,7 @@ namespace mxldl::channel
         , _cardIdLabel(std::move(cardIdLabel))
     {
         _status.setActiveVideoFlowId(_cfg.videoFlowId.toString());
+        _status.flowsReady.store(true);
 
         ops::Labels const labels = {
             {"card_id", _cardIdLabel},
@@ -156,6 +158,7 @@ namespace mxldl::channel
         _reconnectTotal = &metrics.counter("mxl_decklink_reconnect_total", "Channel reconnect attempts", labels);
         _flowReopens = &metrics.counter("mxl_decklink_flow_reopens_total", "MXL flows re-created by their writer; the reader was re-opened", labels);
         _stateGauge = &metrics.gauge("mxl_decklink_channel_state", "Channel state (0=init 1=healthy 2=degraded 3=failed)", labels);
+        _realtimeActive = &metrics.gauge("mxl_decklink_realtime_active", "The channel's supervisor thread runs with real-time scheduling (0/1)", labels);
         _bufferedVideoGauge = &metrics.gauge("mxl_decklink_buffered_video_frames", "Frames buffered in the device", labels);
         _bufferedAudioGauge = &metrics.gauge("mxl_decklink_buffered_audio_samples", "Audio sample frames buffered in the device", labels);
         _readOffsetGauge = &metrics.gauge("mxl_decklink_read_offset_grains", "Output: grains read behind the newest grain (CHx_READ_OFFSET_GRAINS, capped)", labels);
@@ -189,13 +192,16 @@ namespace mxldl::channel
         _running.store(true);
         _supervisor = std::thread([this] {
             util::setThreadName("out-ch" + std::to_string(_cfg.index));
-            if (_globalCfg.rtSched)
+            bool realtime = _globalCfg.rtSched;
+            if (realtime)
             {
                 if (auto const err = util::setRealtimePriority(_globalCfg.realtimePriority))
                 {
+                    realtime = false;
                     log::warn("rt_priority_failed", {{"channel_index", _cfg.index}, {"details", *err}});
                 }
             }
+            _realtimeActive->set(realtime ? 1 : 0);
             if (_globalCfg.cpuPinList)
             {
                 if (auto const err = util::pinToCpus(*_globalCfg.cpuPinList))
@@ -238,6 +244,7 @@ namespace mxldl::channel
                 return;
             }
 
+            followLiveFlows();
             if (!_streamingUp.load())
             {
                 if (attempt > 0)
@@ -401,7 +408,7 @@ namespace mxldl::channel
                 return false;
             }
             _sourceUnavailable = true; // until the readers are open
-            _videoReader = std::make_unique<mxlbridge::VideoReader>(readerDomain(_cfg.readerDomainPath), _cfg.videoFlowId.toString());
+            _videoReader = std::make_unique<mxlbridge::VideoReader>(readerDomain(readerPath(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId)), _cfg.videoFlowId.toString());
             _videoRate = _videoReader->grainRate();
             _videoConfig = _videoReader->configInfo();
             if (auto const details = formatMismatch())
@@ -427,7 +434,7 @@ namespace mxldl::channel
                     slot.cfg = afCfg;
                     if (!afCfg.flowId.isNil() && afCfg.mxlActive)
                     {
-                        slot.reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(afCfg.readerDomainPath), afCfg.flowId.toString());
+                        slot.reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(readerPath(afCfg.readerDomainPath, afCfg.readerDomainId, afCfg.flowId)), afCfg.flowId.toString());
                         slot.config = slot.reader->configInfo();
                     }
                     // Nil UUID = unassigned: mapped DeckLink channels stay silent.
@@ -439,7 +446,7 @@ namespace mxldl::channel
             // other channels releasing readers never walk it (flowsync.hpp).
             // It takes readers of any instance, so audio from another domain
             // joins it too.
-            _sync = std::make_unique<mxlbridge::FlowSyncGroup>(readerDomain(_cfg.readerDomainPath).path());
+            _sync = std::make_unique<mxlbridge::FlowSyncGroup>(readerDomain(readerPath(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId)).path());
             _sync->addReader(_videoReader->handle());
             for (auto const& af : _audioFlows)
             {
@@ -1300,6 +1307,110 @@ namespace mxldl::channel
         return *_readerDomains.back();
     }
 
+    std::string OutputChannel::readerPath(std::string const& legDomainPath, std::string const& domainId, util::Uuid const& flowId) const
+    {
+        auto const it = _foundPaths.find({domainId, flowId.toString()});
+        if (it != _foundPaths.end())
+        {
+            return it->second;
+        }
+        return legDomainPath.empty() ? _domain.path() : legDomainPath;
+    }
+
+    void OutputChannel::followLiveFlows()
+    {
+        struct Wanted
+        {
+            std::string domainId;
+            util::Uuid flowId;
+            std::string path;
+        };
+        std::vector<Wanted> wanted; // the flows without a signal
+        auto const want = [&](std::string const& path, std::string const& domainId, util::Uuid const& flowId) {
+            if (!domainId.empty() && !flowId.isNil())
+            {
+                wanted.push_back({domainId, flowId, readerPath(path, domainId, flowId)});
+            }
+        };
+        if (_streamingUp.load())
+        {
+            std::lock_guard const lock{_callbackMutex};
+            if (_videoStalled || _videoFlowInvalid)
+            {
+                want(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId);
+            }
+            for (auto const& af : _audioFlows)
+            {
+                if (af.stalled || af.flowInvalid)
+                {
+                    want(af.cfg.readerDomainPath, af.cfg.readerDomainId, af.cfg.flowId);
+                }
+            }
+        }
+        else if (_sourceUnavailable)
+        {
+            want(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId);
+            for (auto const& af : _cfg.audioFlows)
+            {
+                if (_cfg.audioEnable && af.mxlActive)
+                {
+                    want(af.readerDomainPath, af.readerDomainId, af.flowId);
+                }
+            }
+        }
+        auto const now = steadyNowNs();
+        bool const look = !wanted.empty() && now >= _nextLookNs;
+        if (look || wanted.empty())
+        {
+            _nextLookNs = now + 1'000'000'000ULL;
+        }
+        if (!look)
+        {
+            return;
+        }
+
+        auto const domains = mxlbridge::scanDomains(_globalCfg.domainScanPath);
+        for (auto const& w : wanted)
+        {
+            auto const flowId = w.flowId.toString();
+            std::string live;
+            for (auto const& d : domains)
+            {
+                // The directory read now wins.
+                if (d.id == w.domainId && live != w.path && mxlbridge::flowIsLive(d.path, flowId))
+                {
+                    live = d.path;
+                }
+            }
+            if (live.empty() || live == w.path)
+            {
+                continue;
+            }
+            _foundPaths[{w.domainId, flowId}] = live;
+            log::info("mxl_flow_found_in_other_directory",
+                {
+                    {"channel_index", _cfg.index},
+                    {"channel_label", _cfg.label},
+                    {"flow_id", flowId},
+                    {"domain_id", w.domainId},
+                    {"from", w.path},
+                    {"to", live},
+                });
+            std::lock_guard const lock{_callbackMutex};
+            if (_cfg.videoFlowId == w.flowId)
+            {
+                markVideoFlowInvalid();
+            }
+            for (std::size_t slot = 0; slot < _audioFlows.size(); ++slot)
+            {
+                if (_audioFlows[slot].cfg.flowId == w.flowId)
+                {
+                    markAudioFlowInvalid(slot);
+                }
+            }
+        }
+    }
+
     void OutputChannel::requestReopen()
     {
         {
@@ -1434,7 +1545,7 @@ namespace mxldl::channel
                     {"channel_label", _cfg.label},
                     {"essence", essence},
                     {"flow_id", flowId.toString()},
-                    {"details", "MXL_ERR_FLOW_INVALID: the writer re-created the flow; re-opening the reader"},
+                    {"details", "the flow was re-created, or found in another directory with this domain id; re-opening the reader"},
                 });
         };
         if (oldVideo)
@@ -1470,7 +1581,7 @@ namespace mxldl::channel
         {
             try
             {
-                newVideo = std::make_unique<mxlbridge::VideoReader>(readerDomain(_cfg.readerDomainPath), _cfg.videoFlowId.toString());
+                newVideo = std::make_unique<mxlbridge::VideoReader>(readerDomain(readerPath(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId)), _cfg.videoFlowId.toString());
                 // The frame rate also tells progressive from interlaced
                 // (the same grain rate in MXL).
                 formatChanged = formatChanged || !sameVideoFormat(newVideo->configInfo(), _videoConfig) || !sameRate(newVideo->grainRate(), _videoRate);
@@ -1485,7 +1596,7 @@ namespace mxldl::channel
             auto const& af = _audioFlows[slot];
             try
             {
-                auto reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(af.cfg.readerDomainPath), af.cfg.flowId.toString());
+                auto reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(readerPath(af.cfg.readerDomainPath, af.cfg.readerDomainId, af.cfg.flowId)), af.cfg.flowId.toString());
                 formatChanged = formatChanged || !sameAudioFormat(reader->configInfo(), af.config);
                 newAudio.emplace_back(slot, std::move(reader));
             }

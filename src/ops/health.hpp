@@ -25,9 +25,15 @@ namespace mxldl::ops
         /// within the last 5 seconds (§7.1).
         void heartbeat();
 
-        /// When set, /readyz is 503 until the function returns true.
-        /// Used for "registered with the NMOS registry".
-        void setReadyGate(std::function<bool()> gate);
+        struct Registration
+        {
+            bool now = false;
+            bool once = false; // at least once since the start
+        };
+
+        /// Set when an NMOS registry is configured: /readyz is 503 until the
+        /// node has been registered once (§7.1).
+        void setRegistration(std::function<Registration()> registration);
 
         HttpResponse livez();
         HttpResponse readyz();
@@ -39,6 +45,6 @@ namespace mxldl::ops
         channel::ChannelManager& _channels;
         Registry& _metrics;
         std::atomic<std::uint64_t> _lastHeartbeatTai{0};
-        std::function<bool()> _readyGate;
+        std::function<Registration()> _registration;
     };
 }

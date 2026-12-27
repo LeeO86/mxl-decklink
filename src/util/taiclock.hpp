@@ -12,6 +12,19 @@ namespace mxldl::util
     /// read from CLOCK_TAI. Matches MXL's own mxlGetTime().
     std::uint64_t taiNowNs();
 
+    /// TAI - UTC since 2017-01-01; a new leap second changes it.
+    inline constexpr int kTaiMinusUtc = 37;
+
+    /// CLOCK_TAI - CLOCK_REALTIME of the host in whole seconds (0 on a host
+    /// whose kernel was never told the offset).
+    int hostTaiOffset();
+
+    /// Every grain index comes from CLOCK_TAI: right only with this offset.
+    inline bool timingTrusted()
+    {
+        return hostTaiOffset() == kTaiMinusUtc;
+    }
+
     /// Timestamp source selection (§3.5): `host` uses CLOCK_TAI at callback
     /// entry, `hardware` offset-calibrates the card's reference clock against
     /// CLOCK_TAI and recalibrates on a rolling basis.

@@ -2,7 +2,7 @@
 #include "metrics.hpp"
 
 #include <algorithm>
-#include <cstdio>
+#include <charconv>
 
 #include "util/logging.hpp"
 
@@ -16,9 +16,9 @@ namespace mxldl::ops
             {
                 return std::to_string(static_cast<std::int64_t>(v));
             }
+            // Shortest text that reads back as the same number.
             char buf[64];
-            ::snprintf(buf, sizeof(buf), "%g", v);
-            return buf;
+            return {buf, std::to_chars(buf, buf + sizeof(buf), v).ptr};
         }
     }
 

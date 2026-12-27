@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Platform lifecycle: start → /readyz (registry registration) → SIGTERM →
-# exit 143, Registration DELETE, own output domain removed.
+# Platform lifecycle: start without a registry (/readyz 503) → registry comes
+# (200) → registry lost (still 200, visible in the body and the metric) →
+# registry back and empty (registered again) → SIGTERM → exit 143,
+# Registration DELETE, own output domain removed.
 set -u -o pipefail
 
 BIN="${1:-build/mxl-decklink}"
@@ -41,6 +43,7 @@ trap cleanup EXIT
 [[ -x "$BIN" ]] || { echo "[lifecycle] binary not found: $BIN" >&2; exit 2; }
 mkdir -p "$DOMAIN" "$ROOT/config"
 
+start_registry() {
 python3 - "$REG_PORT" "$QUERY_PORT" "$MOCK_LOG" <<'PY' &
 import json, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -97,7 +100,28 @@ threading.Thread(target=serve, args=(reg_port,), daemon=True).start()
 serve(query_port)
 PY
 MOCK_PID=$!
-sleep 0.4
+}
+
+stop_registry() {
+    kill -TERM "$MOCK_PID" 2>/dev/null || true
+    wait "$MOCK_PID" 2>/dev/null || true
+    MOCK_PID=""
+}
+
+readyz() {
+    curl -s -w ' %{http_code}' --max-time 2 "http://127.0.0.1:${WEB_PORT}/readyz" || true
+}
+
+# wait_readyz SECONDS PATTERN: until the reply (body, blank, code) matches.
+wait_readyz() {
+    local deadline=$(( $(date +%s) + $1 ))
+    while (( $(date +%s) < deadline )); do
+        kill -0 "$PID" 2>/dev/null || fail "process exited"
+        [[ "$(readyz)" == $2 ]] && return 0
+        sleep 0.4
+    done
+    fail "/readyz did not match $2: $(readyz)"
+}
 
 env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
     MXL_DECKLINK_BACKEND=mock \
@@ -127,21 +151,16 @@ env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" \
     "$BIN" >"$LOG" 2>&1 &
 PID=$!
 
-deadline=$(( $(date +%s) + 25 ))
-ready=0
-while (( $(date +%s) < deadline )); do
-    if ! kill -0 "$PID" 2>/dev/null; then
-        fail "process exited before /readyz"
-    fi
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${WEB_PORT}/readyz" || true)
-    if [[ "$code" == "200" ]]; then
-        ready=1
-        break
-    fi
-    sleep 0.4
-done
-[[ "$ready" == 1 ]] || fail "/readyz did not become 200"
+wait_readyz 15 '*"reason":"nmos node is not registered"*"nmos_registered":false* 503'
+start_registry
+wait_readyz 40 '*"nmos_registered":true* 200'
 [[ -f "$DOMAIN/domain_def.json" ]] || fail "output domain was not created"
+
+stop_registry
+wait_readyz 40 '*"nmos_registered":false* 200'
+curl -s --max-time 2 "http://127.0.0.1:${WEB_PORT}/metrics" | grep -q '^mxl_decklink_nmos_registered 0$' || fail "mxl_decklink_nmos_registered is not 0"
+start_registry
+wait_readyz 60 '*"nmos_registered":true* 200'
 
 kill -TERM "$PID"
 wait "$PID"

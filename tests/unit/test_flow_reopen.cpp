@@ -26,6 +26,7 @@
 #include "config/videomodes.hpp"
 #include "mxlbridge/audiowriter.hpp"
 #include "mxlbridge/domain.hpp"
+#include "mxlbridge/domainscan.hpp"
 #include "mxlbridge/videowriter.hpp"
 #include "ops/metrics.hpp"
 #include "util/interlace.hpp"
@@ -906,6 +907,104 @@ TEST_CASE("a source that was missing for 9 s plays within 3 s of its return")
     out.stop();
 }
 
+TEST_CASE("two directories with one domain id: the output goes on with the one where the flow is written")
+{
+    Rig rig("double");
+    rig.withAudio();
+    fs::path const root = rig.path.string() + "-root";
+    fs::remove_all(root);
+    std::string const id = "11111111-1111-4111-8111-111111111111";
+    struct Side
+    {
+        std::string path;
+        std::unique_ptr<mxlbridge::Domain> domain;
+        std::unique_ptr<VideoSource> video;
+        std::unique_ptr<AudioSource> audio;
+    };
+    Side sides[2];
+    for (int i = 0; i < 2; ++i)
+    {
+        sides[i].path = (root / (i == 0 ? "origin" : "mirror")).string();
+        CHECK(mxlbridge::adoptOutputDomain({sides[i].path, id, std::nullopt}) == id);
+        sides[i].domain = std::make_unique<mxlbridge::Domain>(sides[i].path);
+    }
+    std::uint8_t fill = 0x30;
+    auto const create = [&](Side& s) {
+        s.video.reset();
+        s.audio.reset();
+        ++fill;
+        s.video = std::make_unique<VideoSource>(*s.domain, rig.video, fill);
+        s.audio = std::make_unique<AudioSource>(*s.domain, rig.audio, fill << 16);
+    };
+    auto const plays = [&](std::string const& name) {
+        CAPTURE(name);
+        auto const from = std::chrono::steady_clock::now();
+        auto const frames = rig.played->frameCount();
+        auto const pairs = rig.played->pairCount();
+        CHECK(waitUntil([&] { return rig.played->countSince(frames, fill) >= 10; }, 4s));
+        CHECK(waitUntil([&] { return rig.played->audioSince(pairs, fill << 16) >= 10; }, 1s));
+        MESSAGE(name << ": 10 new frames and blocks after "
+                     << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count() << " ms");
+    };
+
+    rig.global.domainScanPath = root.string();
+    rig.ch.readerDomainPath = sides[0].path;
+    rig.ch.readerDomainId = id;
+    rig.ch.audioFlows[0].readerDomainPath = sides[0].path;
+    rig.ch.audioFlows[0].readerDomainId = id;
+    create(sides[0]);
+    std::this_thread::sleep_for(200ms);
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    out.start();
+    plays("start");
+
+    // The flow files stay, nothing is written any more: like a killed writer.
+    auto const kill = [](Side& s) {
+        s.video->paused = true;
+        s.audio->paused = true;
+    };
+    for (auto const& [from, to] : {std::pair{0, 1}, std::pair{1, 0}})
+    {
+        auto const reopens = rig.reopens();
+        kill(sides[from]);
+        create(sides[to]);
+        plays(from == 0 ? "origin dead, mirror live" : "mirror dead, origin live");
+        CHECK(rig.reopens() == reopens + 2);
+    }
+    // Dead files in both: nothing to switch to, no swapping back and forth.
+    kill(sides[0]);
+    std::this_thread::sleep_for(700ms); // the newest grain is no longer young
+    auto const reopens = rig.reopens();
+    std::this_thread::sleep_for(3s);
+    CHECK(rig.reopens() == reopens);
+    CHECK(out.status().state.load() == channel::State::Degraded);
+    // The flow is gone from the directory, not only dead.
+    sides[0].video.reset();
+    sides[0].audio.reset();
+    create(sides[1]);
+    plays("origin deleted, mirror live");
+    CHECK(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 1s));
+    CHECK(rig.reconnects() == 0.0);
+    out.stop();
+
+    // A start while the directory of the route holds only the dead flow.
+    create(sides[0]);
+    std::this_thread::sleep_for(100ms);
+    kill(sides[0]);
+    create(sides[1]);
+    channel::OutputChannel second(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    second.start();
+    plays("start on the dead one");
+    second.stop();
+    for (auto& s : sides)
+    {
+        s.video.reset();
+        s.audio.reset();
+        s.domain.reset();
+    }
+    fs::remove_all(root);
+}
+
 TEST_CASE("video and audio come back within 3 s, whatever happened to the source")
 {
     Rig rig("matrix");
@@ -1588,7 +1687,7 @@ TEST_CASE("CHx_SDI_LEVEL is set before the output starts and the effective level
         char const* expectedLog;
         bool refuseSingleLink = false;
     };
-    // The card on small: Level B, dual link, Level A supported.
+    // A tested card: Level B, dual link, Level A supported.
     for (auto const& c : {Case{config::SdiLevel::A, true, "A", "single", "sdi_level_set"},
                           Case{config::SdiLevel::B, true, "B", "dual", "sdi_level_set"},
                           Case{config::SdiLevel::Driver, true, "B", "dual", ""},

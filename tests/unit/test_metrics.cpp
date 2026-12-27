@@ -59,3 +59,14 @@ TEST_CASE("instrument identity: same name+labels returns the same instrument")
     b.inc();
     CHECK(a.value() == 2.0);
 }
+
+TEST_CASE("large sums and counters are not rounded")
+{
+    Registry reg;
+    reg.counter("bytes_total", "b").inc(123456789012.0);
+    auto& h = reg.histogram("latency_seconds", "l", {0.001});
+    h.observe(1234567.125);
+    auto const text = reg.render();
+    CHECK(text.find("bytes_total 123456789012\n") != std::string::npos);
+    CHECK(text.find("latency_seconds_sum 1234567.125\n") != std::string::npos);
+}
