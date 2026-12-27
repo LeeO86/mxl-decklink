@@ -79,6 +79,9 @@ namespace mxldl::channel
 
         void supervisorLoop();
         bool bringUp();
+        /// Why the source flow cannot be played in the output's video mode
+        /// (frame rate or size); nullopt when it can.
+        [[nodiscard]] std::optional<std::string> formatMismatch() const;
         void tearDownStreaming();
         void onFrameCompleted(std::uint64_t frameId, dl::CompletionResult result);
         void onRenderAudio(bool preroll);
@@ -207,6 +210,7 @@ namespace mxldl::channel
         std::condition_variable _wake;
         std::atomic<bool> _reopenRequested{false};
         ReopenSchedule _reopen; // supervisor thread only
+        bool _sourceUnavailable = false; // the last bring-up failed because of the source; supervisor thread only
         bool _reopenDegraded = false; // supervisor thread only
 
         // Source stalls (§2.4): flags under _callbackMutex, clock atomics for

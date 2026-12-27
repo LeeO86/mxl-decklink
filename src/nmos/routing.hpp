@@ -71,4 +71,13 @@ namespace mxldl::nmosroute
     [[nodiscard]] std::optional<std::string> applyActivation(std::vector<config::ChannelConfig>& channels, std::vector<Leg> const& legs,
         Activation const& activation, std::vector<DomainBinding> const& domains, std::string const& primaryDomainPath,
         bool requireDomainDirectory = true);
+
+    /// The channels of an edited configuration (`after`; `before` = the
+    /// configuration without the edit) with the routes that run now. The
+    /// configuration does not know the domain of an IS-05 route, nor its flow
+    /// when the environment sets one: an edit of something else must not take
+    /// the route away. A leg whose flow id or active flag was edited follows
+    /// the edit.
+    [[nodiscard]] std::vector<config::ChannelConfig> keepRoutes(std::vector<config::ChannelConfig> const& before,
+        std::vector<config::ChannelConfig> after, std::vector<config::ChannelConfig> const& running);
 }

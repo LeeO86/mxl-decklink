@@ -185,6 +185,18 @@ namespace
             return n;
         }
 
+        /// Audio blocks since pair `from` whose first sample is `value`.
+        std::size_t audioSince(std::size_t from, std::int32_t value)
+        {
+            std::lock_guard const lock{mutex};
+            std::size_t n = 0;
+            for (auto i = from; i < avPairs.size(); ++i)
+            {
+                n += avPairs[i].first == value >> 16 ? 1 : 0;
+            }
+            return n;
+        }
+
         std::uint64_t soundBlocks()
         {
             std::lock_guard const lock{mutex};
@@ -877,6 +889,177 @@ TEST_CASE("output channel re-opens a re-created video flow and keeps playing")
 
     out.stop();
     source.reset();
+}
+
+TEST_CASE("a source that was missing for 9 s plays within 3 s of its return")
+{
+    // The pause between two bring-ups grew to 5 and then 10 s, also when only
+    // the source was missing (the output started before its source).
+    Rig rig("return");
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    out.start();
+    std::this_thread::sleep_for(9s);
+    CHECK(rig.played->frameCount() == 0);
+    auto const source = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+    CHECK(waitUntil([&] { return rig.played->countSince(0, kGen1) >= 10; }, 3s));
+    CHECK(out.status().state.load() == channel::State::Healthy);
+    out.stop();
+}
+
+TEST_CASE("video and audio come back within 3 s, whatever happened to the source")
+{
+    Rig rig("matrix");
+    rig.withAudio();
+    auto const path = rig.path.string() + "-source"; // a domain of its own, so that it can go away
+    auto const mirror = rig.path.string() + "-new";
+    fs::remove_all(path);
+    fs::remove_all(mirror);
+    auto domain = std::make_unique<mxlbridge::Domain>(path);
+    rig.ch.readerDomainPath = path;
+    rig.ch.audioFlows[0].readerDomainPath = path;
+
+    constexpr std::int32_t kSound[] = {0x10000000, 0x20000000};
+    std::unique_ptr<mxlbridge::Domain> newDomain;
+    std::unique_ptr<VideoSource> video;
+    std::unique_ptr<AudioSource> audio;
+    int generation = 0;
+    auto const create = [&](mxlbridge::Domain& in) {
+        generation ^= 1;
+        video = std::make_unique<VideoSource>(in, rig.video, generation == 1 ? kGen1 : kGen2);
+        audio = std::make_unique<AudioSource>(in, rig.audio, kSound[generation]);
+    };
+    auto const destroy = [&] {
+        video.reset();
+        audio.reset();
+    };
+    create(*domain);
+    std::this_thread::sleep_for(200ms);
+
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    out.start();
+    REQUIRE(waitUntil([&] { return rig.played->countSince(0, kGen1) >= 10 && rig.played->audioSince(0, kSound[1]) >= 10; }, 3s));
+
+    struct Case
+    {
+        std::string name;
+        double reopens; // 0: the flow stayed
+        std::function<void()> act;
+    };
+    std::vector<Case> const cases = {
+        {"stalls for 5 s", 0,
+            [&] {
+                video->paused = true;
+                audio->paused = true;
+                std::this_thread::sleep_for(5s);
+                video->paused = false;
+                audio->paused = false;
+            }},
+        {"gone for 5 s", 2,
+            [&] {
+                destroy();
+                std::this_thread::sleep_for(5s);
+                create(*domain);
+            }},
+        {"replaced at once", 2,
+            [&] {
+                destroy();
+                create(*domain);
+            }},
+        {"replaced while the newest grain is invalid", 2,
+            [&] {
+                video->invalidNext = 1000;
+                std::this_thread::sleep_for(200ms);
+                destroy();
+                create(*domain);
+            }},
+        {"the domain directory gone for 2 s", 2,
+            [&] {
+                destroy();
+                domain.reset();
+                fs::remove_all(path);
+                std::this_thread::sleep_for(2s);
+                domain = std::make_unique<mxlbridge::Domain>(path);
+                create(*domain);
+            }},
+        {"replaced by a rename (a mirror)", 2,
+            [&] {
+                destroy();
+                newDomain = std::make_unique<mxlbridge::Domain>(mirror);
+                create(*newDomain);
+                for (auto const& id : {rig.video.id, rig.audio.id})
+                {
+                    fs::rename(fs::path(mirror) / (id.toString() + ".mxl-flow"), fs::path(path) / (id.toString() + ".mxl-flow"));
+                }
+            }},
+    };
+    for (auto const& c : cases)
+    {
+        CAPTURE(c.name);
+        auto const reopens = rig.reopens();
+        auto const oldGeneration = generation;
+        c.act();
+        auto const returned = std::chrono::steady_clock::now();
+        auto const frames = rig.played->frameCount();
+        auto const pairs = rig.played->pairCount();
+        auto const grains = out.status().grainsCommitted.load();
+        // New pictures and new sound, not the held ones.
+        CHECK((c.reopens == 0) == (generation == oldGeneration));
+        CHECK(waitUntil([&] { return rig.played->countSince(frames, generation == 1 ? kGen1 : kGen2) >= 10 && out.status().grainsCommitted.load() >= grains + 10; }, 3s));
+        auto const videoMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - returned).count();
+        CHECK(waitUntil([&] { return rig.played->audioSince(pairs, kSound[generation]) >= 10; }, 3s));
+        auto const audioMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - returned).count();
+        MESSAGE(c.name << ": 10 new frames after " << videoMs << " ms, 10 blocks of new sound after " << audioMs << " ms");
+        CHECK(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 1s));
+        CHECK(waitUntil([&] { return rig.reopens() == reopens + c.reopens; }, 1s));
+    }
+    CHECK(rig.reconnects() == 0.0);
+    out.stop();
+    destroy();
+    domain.reset();
+    newDomain.reset();
+    std::error_code ec;
+    fs::remove_all(path, ec);
+    fs::remove_all(mirror, ec);
+}
+
+TEST_CASE("a source replaced by one with another rate or frame size is refused with the reason, and the right one plays again")
+{
+    Rig rig("format");
+    LogCapture logs;
+    auto source = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+    std::this_thread::sleep_for(200ms);
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    out.start();
+    REQUIRE(waitUntil([&] { return rig.played->countSince(0, kGen1) >= 10; }, 3s));
+
+    std::size_t refused = 0;
+    for (bool const rate : {true, false})
+    {
+        CAPTURE(rate);
+        auto other = rig.video;
+        if (rate)
+        {
+            other.rateNumerator = 25;
+        }
+        else
+        {
+            other.width = 1920;
+            other.height = 1080;
+        }
+        source.reset();
+        source = std::make_unique<VideoSource>(*rig.domain, other, kGen2);
+        CHECK(waitUntil([&] { return logs.of("output_format_mismatch").size() > refused; }, 3s));
+        CHECK(waitUntil([&] { return out.status().state.load() == channel::State::Failed; }, 1s));
+        CHECK(rig.played->countSince(0, kGen2) == 0); // never on the output
+
+        source.reset();
+        auto const before = rig.played->frameCount();
+        source = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+        CHECK(waitUntil([&] { return rig.played->countSince(before, kGen1) >= 10; }, 3s));
+        CHECK(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 1s));
+        refused = logs.of("output_format_mismatch").size();
+    }
+    out.stop();
 }
 
 TEST_CASE("output channel re-opens a re-created audio flow of its sync group")

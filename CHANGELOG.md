@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **The start no longer fails with exit code 75 (`port_bind_failed`) when the NMOS ports open a moment later.** The start checked the ports once, right after the servers were started; when their threads were a little slower (seen on a busy host), the process ended although nothing was wrong. It now waits up to 5 s for them.
+- **A used NMOS port ends the start with exit code 75.** When another process had `NMOS_PORT` or `NMOS_PORT` + 1, the process ran on without NMOS and without an error.
+- **A change in the web UI no longer cuts other outputs.** Every saved change, for example the label of an input, took the outputs that were routed over IS-05 to another function's domain back to this function's own domain (state `failed`, no picture), and flow ids set by the environment replaced the routed ones. A change now keeps every route that it does not touch.
+- **An output plays again within 3 s when its source comes back after a long time.** When the output started before its source, or a route pointed to a flow that was not there, the pause between two tries grew to 10 s. It is now 1 s at most while only the source is missing.
+- **A source with another frame rate or frame size than the output's video mode is refused with the reason** (`output_format_mismatch`, channel state `failed`) instead of being sent to the card. Before, a source that came back at half the rate was played with stalls and broken audio, and one with another frame size as a broken picture. The right source plays again as soon as it is there.
+
 ## 1.0.8
 
 - **A slow or silent client no longer holds up `/livez`, `/metrics` and the web UI.** The web server handled one connection at a time: a client that sent nothing held every request for up to 3 s (the liveness probe's timeout), and one that read its reply slowly held them with no limit. Now each connection is served on its own thread (up to 32 at once; more get 503), a reply must be taken within 2 s, and the request handler still runs one request at a time, as before. New smoke step with `tests/integration/slow_client.py`.

@@ -12,6 +12,7 @@
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
 #include "util/threading.hpp"
+#include "util/v210.hpp"
 
 namespace mxldl::channel
 {
@@ -24,6 +25,10 @@ namespace mxldl::channel
             constexpr std::size_t n = sizeof(kBackoffMs) / sizeof(kBackoffMs[0]);
             return kBackoffMs[attempt < n ? attempt : n - 1];
         }
+
+        // §3.7: longest wait between two bring-ups when only the source is
+        // missing (the card is fine).
+        constexpr std::uint64_t kSourceRetryMaxMs = 1000;
 
         // §2.4: late/dropped rate above this threshold within the window
         // triggers a preroll reset.
@@ -247,7 +252,13 @@ namespace mxldl::channel
                 else
                 {
                     setState(State::Failed);
-                    auto const waitMs = backoffForAttempt(attempt++);
+                    auto waitMs = backoffForAttempt(attempt++);
+                    if (_sourceUnavailable)
+                    {
+                        // Only the source is missing: look for it often
+                        // enough to play within 3 s of its return.
+                        waitMs = std::min(waitMs, kSourceRetryMaxMs);
+                    }
                     log::warn("channel_bringup_failed",
                         {
                             {"channel_index", _cfg.index},
@@ -344,6 +355,7 @@ namespace mxldl::channel
     bool OutputChannel::bringUp()
     {
         setState(State::Init);
+        _sourceUnavailable = false;
         _videoFlowInvalid = false;
         _reopenRequested.store(false);
         _reopen.clear();
@@ -388,9 +400,23 @@ namespace mxldl::channel
                     });
                 return false;
             }
+            _sourceUnavailable = true; // until the readers are open
             _videoReader = std::make_unique<mxlbridge::VideoReader>(readerDomain(_cfg.readerDomainPath), _cfg.videoFlowId.toString());
             _videoRate = _videoReader->grainRate();
             _videoConfig = _videoReader->configInfo();
+            if (auto const details = formatMismatch())
+            {
+                log::error("output_format_mismatch",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"video_mode", _mode.name},
+                        {"flow_id", _cfg.videoFlowId.toString()},
+                        {"details", *details},
+                    });
+                tearDownStreaming();
+                return false;
+            }
             _audioFlows.clear();
             if (_cfg.audioEnable)
             {
@@ -423,6 +449,7 @@ namespace mxldl::channel
                 }
             }
 
+            _sourceUnavailable = false;
             _playback = _subDevice.openPlayback();
             if (!_playback)
             {
@@ -582,6 +609,7 @@ namespace mxldl::channel
                                 {"details", "no grain from the source flow; the bring-up fails and retries"},
                             });
                     }
+                    _sourceUnavailable = true;
                     tearDownStreaming();
                     return false;
                 }
@@ -668,6 +696,7 @@ namespace mxldl::channel
                             {"head_index", head},
                             {"read_offset_grains", _readOffset},
                         });
+                    _sourceUnavailable = true;
                     tearDownStreaming();
                     return false;
                 }
@@ -726,6 +755,22 @@ namespace mxldl::channel
             tearDownStreaming();
             return false;
         }
+    }
+
+    std::optional<std::string> OutputChannel::formatMismatch() const
+    {
+        auto const rate = _videoRate;
+        if (rate.numerator * _mode.rateDenominator != rate.denominator * _mode.rateNumerator)
+        {
+            return "the flow has " + std::to_string(rate.numerator) + "/" + std::to_string(rate.denominator) + " frames/s, the output mode " +
+                   std::to_string(_mode.rateNumerator) + "/" + std::to_string(_mode.rateDenominator);
+        }
+        if (_videoConfig.discrete.sliceSizes[0] != util::v210RowBytes(_mode.width) ||
+            (_videoReader->frameHeight() != 0 && _videoReader->frameHeight() != _mode.height))
+        {
+            return "the flow has another frame size than the output mode (" + std::to_string(_mode.width) + "x" + std::to_string(_mode.height) + ")";
+        }
+        return std::nullopt;
     }
 
     void OutputChannel::tearDownStreaming()

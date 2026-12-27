@@ -69,6 +69,12 @@ namespace mxldl::mxlbridge
             return _interlaced;
         }
 
+        /// frame_height of the flow definition; 0 when it was not readable.
+        [[nodiscard]] std::uint32_t frameHeight() const
+        {
+            return _frameHeight;
+        }
+
         [[nodiscard]] bool bottomFieldFirst() const
         {
             return _bottomFieldFirst;

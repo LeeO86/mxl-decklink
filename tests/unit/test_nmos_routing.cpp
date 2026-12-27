@@ -135,3 +135,41 @@ TEST_CASE("ensureDomainId writes a stable domain_def.json")
     CHECK(body.find("\"tags\"") != std::string::npos);
     fs::remove_all(root);
 }
+
+TEST_CASE("an edit in the web UI keeps the routes it does not touch")
+{
+    util::Uuid const own = *util::parseUuid("11111111-1111-4111-8111-111111111111");
+    util::Uuid const routed = *util::parseUuid("22222222-2222-4222-8222-222222222222");
+    config::ChannelConfig out;
+    out.index = 1;
+    out.direction = config::Direction::Output;
+    out.videoFlowId = own; // from the environment
+    out.audioFlows.push_back({});
+    out.audioFlows[0].flowId = own;
+    std::vector<config::ChannelConfig> const before = {out};
+    auto running = before; // routed over IS-05 since
+    running[0].videoFlowId = routed;
+    running[0].readerDomainPath = "/dev/shm/mxl/other";
+    running[0].audioFlows[0].flowId = routed;
+    running[0].audioFlows[0].readerDomainPath = "/dev/shm/mxl/other";
+
+    auto after = before;
+    after[0].label = "renamed";
+    config::ChannelConfig added;
+    added.index = 2;
+    after.push_back(added);
+    auto kept = nmosroute::keepRoutes(before, after, running);
+    REQUIRE(kept.size() == 2);
+    CHECK(kept[0].label == "renamed");
+    kept[0].label = running[0].label;
+    CHECK(kept[0] == running[0]);
+    CHECK(kept[1] == added);
+
+    // The video flow is assigned in the UI: only that leg follows the edit.
+    util::Uuid const assigned = *util::parseUuid("33333333-3333-4333-8333-333333333333");
+    after[0].videoFlowId = assigned;
+    kept = nmosroute::keepRoutes(before, after, running);
+    CHECK(kept[0].videoFlowId == assigned);
+    CHECK(kept[0].readerDomainPath.empty());
+    CHECK(kept[0].audioFlows[0] == running[0].audioFlows[0]);
+}

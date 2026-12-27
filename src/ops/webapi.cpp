@@ -12,6 +12,7 @@
 #include <mxl/mxl.h>
 
 #include "mxlbridge/domainscan.hpp"
+#include "nmos/routing.hpp"
 #include "ops/webui_generated.hpp"
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
@@ -464,6 +465,7 @@ namespace mxldl::ops
             return jsonError(400, "nothing to change");
         }
 
+        auto const before = _store.effectiveConfig();
         auto result = _store.update(changes);
         if (std::holds_alternative<std::string>(result))
         {
@@ -474,7 +476,7 @@ namespace mxldl::ops
         // §7.5.3: apply per-channel changes live; flag global changes.
         bool restartRequired = !config::globalPartEquals(update.config, _activeCfg);
 
-        auto applyResult = _channels.applyChannels(update.config.channels);
+        auto applyResult = _channels.applyChannels(nmosroute::keepRoutes(before.channels, update.config.channels, _channels.channelConfigs()));
         if (std::holds_alternative<std::string>(applyResult))
         {
             // Persisted but not applicable to this card — surface clearly.

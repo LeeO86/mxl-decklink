@@ -213,4 +213,18 @@ PY
 grep -q '"event":"nmos_connection_restored"' "$LOG" || fail "no nmos_connection_restored log"
 say "IS-05 routes restored after the restart"
 stop_node
+
+# Another process has the NMOS port and accepts connections on it.
+python3 -c 'import socket,sys,time; s=socket.create_server(("0.0.0.0", int(sys.argv[1]))); time.sleep(30)' "$NMOS_PORT" &
+HOLDER=$!
+for _ in $(seq 50); do (exec 3<>"/dev/tcp/127.0.0.1/$NMOS_PORT") 2>/dev/null && break; sleep 0.1; done
+env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" MXL_DECKLINK_BACKEND=mock MXL_DECKLINK_CARD_ID=0xa1b2c3d4 \
+    MXL_DOMAIN_PATH="$DOMAIN" CONFIG_DIR="$CONFIG" WEB_PORT="$WEB_PORT" NMOS_ENABLE=true NMOS_PORT="$NMOS_PORT" \
+    CH0_DIRECTION=input CH0_SUBDEVICE_INDEX=0 CH0_VIDEO_MODE=HD720p50 CH0_MXL_VIDEO_FLOW_ID=5fbec3b1-1b0f-417d-9059-8b94a47197ed \
+    timeout 10 "$BIN" >"$LOG" 2>&1
+rc=$?
+kill "$HOLDER" 2>/dev/null
+wait "$HOLDER" 2>/dev/null
+[[ "$rc" == 75 ]] || fail "NMOS port in use: expected exit 75, got $rc"
+say "NMOS port in use: exit 75"
 say "passed"
