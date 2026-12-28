@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // mxl-decklink entry point: startup sequence, signal handling and staged
 // shutdown per SPECIFICATION.md §3.10.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <map>
 #include <thread>
+#include <vector>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -65,6 +67,42 @@ namespace
         int const rc = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
         ::close(fd);
         return rc == 0;
+    }
+
+    /// Another process does not use the port. nmos-cpp does not report a port
+    /// it cannot open, and the other process may accept connections on it.
+    bool tcpPortFree(int port)
+    {
+        int const fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0)
+        {
+            return false;
+        }
+        int const one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(static_cast<std::uint16_t>(port));
+        int const rc = ::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+        ::close(fd);
+        return rc == 0;
+    }
+
+    /// The listeners open on threads of their own, on a busy host a moment
+    /// after the servers were started: wait for them.
+    bool tcpPortsAccept(std::vector<int> const& ports)
+    {
+        auto const until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!std::all_of(ports.begin(), ports.end(), tcpPortAccepts))
+        {
+            if (std::chrono::steady_clock::now() >= until || g_signalReceived.load() != 0)
+            {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return true;
     }
 
     /// Card-level startup with exponential backoff (§3.10: initial 1 s, max
@@ -273,6 +311,11 @@ int main()
 #ifdef MXL_DECKLINK_NMOS
         if (cfg.nmosEnable)
         {
+            if (!tcpPortFree(cfg.nmosPort) || !tcpPortFree(cfg.nmosPort + 1))
+            {
+                mxldl::log::error("port_bind_failed", {{"details", "NMOS_PORT or NMOS_PORT + 1 is in use"}, {"nmos_port", cfg.nmosPort}});
+                return kExitTempFail;
+            }
             try
             {
                 nmosNode = std::make_unique<mxldl::nmosnode::Node>(cfg, channels, card->persistentId(), card->displayName());
@@ -331,7 +374,12 @@ int main()
             return kExitTempFail;
         }
 
-        if (!tcpPortAccepts(cfg.webPort) || (cfg.nmosEnable && (!tcpPortAccepts(cfg.nmosPort) || !tcpPortAccepts(cfg.nmosPort + 1))))
+        std::vector<int> ports{cfg.webPort};
+        if (cfg.nmosEnable)
+        {
+            ports.insert(ports.end(), {cfg.nmosPort, cfg.nmosPort + 1});
+        }
+        if (!tcpPortsAccept(ports) && g_signalReceived.load() == 0)
         {
             mxldl::log::error("port_bind_failed",
                 {{"details", "a configured TCP port is not accepting connections"}, {"web_port", cfg.webPort}, {"nmos_port", cfg.nmosPort}});

@@ -3,15 +3,18 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <string>
 
 #include <mxl/time.h>
+#include <sys/stat.h>
 
 #include "util/audioconv.hpp"
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
 #include "util/threading.hpp"
+#include "util/v210.hpp"
 
 namespace mxldl::channel
 {
@@ -24,6 +27,10 @@ namespace mxldl::channel
             constexpr std::size_t n = sizeof(kBackoffMs) / sizeof(kBackoffMs[0]);
             return kBackoffMs[attempt < n ? attempt : n - 1];
         }
+
+        // §3.7: longest wait between two bring-ups when only the source is
+        // missing (the card is fine).
+        constexpr std::uint64_t kSourceRetryMaxMs = 1000;
 
         // §2.4: late/dropped rate above this threshold within the window
         // triggers a preroll reset.
@@ -247,7 +254,13 @@ namespace mxldl::channel
                 else
                 {
                     setState(State::Failed);
-                    auto const waitMs = backoffForAttempt(attempt++);
+                    auto waitMs = backoffForAttempt(attempt++);
+                    if (_sourceUnavailable)
+                    {
+                        // Only the source is missing: look for it often
+                        // enough to play within 3 s of its return.
+                        waitMs = std::min(waitMs, kSourceRetryMaxMs);
+                    }
                     log::warn("channel_bringup_failed",
                         {
                             {"channel_index", _cfg.index},
@@ -344,6 +357,7 @@ namespace mxldl::channel
     bool OutputChannel::bringUp()
     {
         setState(State::Init);
+        _sourceUnavailable = false;
         _videoFlowInvalid = false;
         _reopenRequested.store(false);
         _reopen.clear();
@@ -388,9 +402,23 @@ namespace mxldl::channel
                     });
                 return false;
             }
+            _sourceUnavailable = true; // until the readers are open
             _videoReader = std::make_unique<mxlbridge::VideoReader>(readerDomain(_cfg.readerDomainPath), _cfg.videoFlowId.toString());
             _videoRate = _videoReader->grainRate();
             _videoConfig = _videoReader->configInfo();
+            if (auto const details = formatMismatch())
+            {
+                log::error("output_format_mismatch",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"video_mode", _mode.name},
+                        {"flow_id", _cfg.videoFlowId.toString()},
+                        {"details", *details},
+                    });
+                tearDownStreaming();
+                return false;
+            }
             _audioFlows.clear();
             if (_cfg.audioEnable)
             {
@@ -423,6 +451,17 @@ namespace mxldl::channel
                 }
             }
 
+            // A source that has only invalid grains must not switch the card's
+            // output on and off at every try.
+            if (!waitForShowableGrain())
+            {
+                log::warn("source_has_no_valid_grain",
+                    {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"flow_id", _cfg.videoFlowId.toString()}});
+                tearDownStreaming();
+                return false;
+            }
+
+            _sourceUnavailable = false; // from here on a failure waits longer: the output is enabled
             _playback = _subDevice.openPlayback();
             if (!_playback)
             {
@@ -728,6 +767,47 @@ namespace mxldl::channel
         }
     }
 
+    bool OutputChannel::waitForShowableGrain()
+    {
+        auto const until = steadyNowNs() + static_cast<std::uint64_t>(_cfg.readerTimeoutMs) * 1'000'000ULL + 200'000'000ULL;
+        auto const depth = static_cast<std::uint64_t>(_cfg.outputPrerollGrains) + 1;
+        do
+        {
+            auto const head = _videoReader->headIndex();
+            if (head == 0)
+            {
+                return true; // no grain yet: the preroll waits for the first one
+            }
+            for (std::uint64_t i = 0; i < depth && i < head; ++i)
+            {
+                mxlbridge::VideoReader::Grain grain{};
+                if (_videoReader->getGrain(head - i, 0, grain) == MXL_STATUS_OK && (grain.info.flags & MXL_GRAIN_FLAG_INVALID) == 0)
+                {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (_running.load() && steadyNowNs() < until);
+        return false;
+    }
+
+    std::optional<std::string> OutputChannel::formatMismatch() const
+    {
+        auto const rate = _videoRate;
+        if (rate.numerator * _mode.rateDenominator != rate.denominator * _mode.rateNumerator)
+        {
+            return "the flow has " + std::to_string(rate.numerator) + "/" + std::to_string(rate.denominator) + " frames/s, the output mode " +
+                   std::to_string(_mode.rateNumerator) + "/" + std::to_string(_mode.rateDenominator);
+        }
+        auto const height = _videoReader->frameHeight();
+        bool const heightOk = height == 0 || height == _mode.height || (height == 480 && _mode.height == 486); // 480-line NTSC
+        if (_videoConfig.discrete.sliceSizes[0] != util::v210RowBytes(_mode.width) || !heightOk)
+        {
+            return "the flow has another frame size than the output mode (" + std::to_string(_mode.width) + "x" + std::to_string(_mode.height) + ")";
+        }
+        return std::nullopt;
+    }
+
     void OutputChannel::tearDownStreaming()
     {
         _streamingUp.store(false);
@@ -972,6 +1052,18 @@ namespace mxldl::channel
             bytes = grain.payload;
             size = grain.info.grainSize;
             _lastFrame.assign(bytes, bytes + size);
+            if (auto const full = static_cast<std::size_t>(util::v210RowBytes(_mode.width)) * _mode.height; size < full)
+            {
+                // 480 lines on an NTSC output (486): black below the picture.
+                static constexpr std::uint32_t kBlack[4] = {0x20010200, 0x04080040, 0x20010200, 0x04080040};
+                _lastFrame.resize(full);
+                for (auto at = size; at + sizeof kBlack <= full; at += sizeof kBlack)
+                {
+                    std::memcpy(_lastFrame.data() + at, kBlack, sizeof kBlack);
+                }
+                bytes = _lastFrame.data();
+                size = full;
+            }
         }
         else if (!_lastFrame.empty())
         {
@@ -1323,6 +1415,19 @@ namespace mxldl::channel
         }
     }
 
+    std::uint64_t OutputChannel::dataFileInode(std::string const& domainPath, util::Uuid const& flowId) const
+    {
+        auto const file = (domainPath.empty() ? _domain.path() : domainPath) + "/" + flowId.toString() + ".mxl-flow/data";
+        struct stat st{};
+        return ::stat(file.c_str(), &st) == 0 ? st.st_ino : 0;
+    }
+
+    bool OutputChannel::mayReopen(std::uint64_t inode, std::uint64_t nowNs) const
+    {
+        auto const last = _reopenedFiles.find(inode);
+        return last == _reopenedFiles.end() || nowNs >= last->second + 2'000'000'000ULL;
+    }
+
     void OutputChannel::reopenInvalidReaders()
     {
         auto const now = steadyNowNs();
@@ -1421,13 +1526,20 @@ namespace mxldl::channel
         bool formatChanged = false;
         std::unique_ptr<mxlbridge::VideoReader> newVideo;
         std::vector<std::pair<std::size_t, std::unique_ptr<mxlbridge::AudioReader>>> newAudio;
+        std::vector<std::uint64_t> opened; // data files
         if (wantVideo)
         {
             try
             {
+                auto const inode = dataFileInode(_cfg.readerDomainPath, _cfg.videoFlowId);
+                if (!mayReopen(inode, now))
+                {
+                    throw std::runtime_error("the data file of the video flow is still the one MXL reported as invalid");
+                }
                 newVideo = std::make_unique<mxlbridge::VideoReader>(readerDomain(_cfg.readerDomainPath), _cfg.videoFlowId.toString());
                 // The frame rate also tells progressive from interlaced
                 // (the same grain rate in MXL).
+                opened.push_back(inode);
                 formatChanged = formatChanged || !sameVideoFormat(newVideo->configInfo(), _videoConfig) || !sameRate(newVideo->grainRate(), _videoRate);
             }
             catch (std::exception const& e)
@@ -1440,14 +1552,26 @@ namespace mxldl::channel
             auto const& af = _audioFlows[slot];
             try
             {
+                auto const inode = dataFileInode(af.cfg.readerDomainPath, af.cfg.flowId);
+                if (!mayReopen(inode, now))
+                {
+                    throw std::runtime_error("the data file of an audio flow is still the one MXL reported as invalid");
+                }
                 auto reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(af.cfg.readerDomainPath), af.cfg.flowId.toString());
                 formatChanged = formatChanged || !sameAudioFormat(reader->configInfo(), af.config);
                 newAudio.emplace_back(slot, std::move(reader));
+                opened.push_back(inode);
             }
             catch (std::exception const& e)
             {
                 error = e.what();
             }
+        }
+
+        std::erase_if(_reopenedFiles, [now](auto const& e) { return now >= e.second + 2'000'000'000ULL; });
+        for (auto const inode : opened)
+        {
+            _reopenedFiles[inode] = now;
         }
 
         if (formatChanged)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "nmos/routing.hpp"
 
+#include <algorithm>
 #include <filesystem>
 
 #include "util/uuid.hpp"
@@ -250,5 +251,46 @@ namespace mxldl::nmosroute
 
         *channel = std::move(updated);
         return std::nullopt;
+    }
+
+    std::vector<config::ChannelConfig> keepRoutes(std::vector<config::ChannelConfig> const& before, std::vector<config::ChannelConfig> after,
+        std::vector<config::ChannelConfig> const& running)
+    {
+        auto const find = [](auto const& list, int index) {
+            auto const it = std::find_if(list.begin(), list.end(), [&](auto const& e) { return e.index == index; });
+            return it == list.end() ? nullptr : &*it;
+        };
+        for (auto& ch : after)
+        {
+            auto const* old = find(before, ch.index);
+            auto const* now = find(running, ch.index);
+            if (old == nullptr || now == nullptr || old->direction != ch.direction || now->direction != ch.direction)
+            {
+                continue;
+            }
+            if (ch.videoFlowId == old->videoFlowId && ch.videoMxlActive == old->videoMxlActive)
+            {
+                ch.videoFlowId = now->videoFlowId;
+                ch.videoMxlActive = now->videoMxlActive;
+                ch.readerDomainPath = now->readerDomainPath;
+            }
+            if (ch.ancFlowId == old->ancFlowId && ch.ancMxlActive == old->ancMxlActive)
+            {
+                ch.ancFlowId = now->ancFlowId;
+                ch.ancMxlActive = now->ancMxlActive;
+            }
+            for (auto& af : ch.audioFlows)
+            {
+                auto const* oldAf = find(old->audioFlows, af.index);
+                auto const* nowAf = find(now->audioFlows, af.index);
+                if (oldAf != nullptr && nowAf != nullptr && af.flowId == oldAf->flowId && af.mxlActive == oldAf->mxlActive)
+                {
+                    af.flowId = nowAf->flowId;
+                    af.mxlActive = nowAf->mxlActive;
+                    af.readerDomainPath = nowAf->readerDomainPath;
+                }
+            }
+        }
+        return after;
     }
 }

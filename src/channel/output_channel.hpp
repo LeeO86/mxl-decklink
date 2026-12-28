@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -79,6 +80,12 @@ namespace mxldl::channel
 
         void supervisorLoop();
         bool bringUp();
+        /// Why the source flow cannot be played in the output's video mode
+        /// (frame rate or size); nullopt when it can.
+        [[nodiscard]] std::optional<std::string> formatMismatch() const;
+        /// True as soon as one of the newest grains can be shown (or there is
+        /// none yet); false when they stay invalid.
+        [[nodiscard]] bool waitForShowableGrain();
         void tearDownStreaming();
         void onFrameCompleted(std::uint64_t frameId, dl::CompletionResult result);
         void onRenderAudio(bool preroll);
@@ -99,6 +106,12 @@ namespace mxldl::channel
         /// Supervisor thread: release the invalid readers and open them again
         /// for the same flow ids.
         void reopenInvalidReaders();
+        /// 0 when there is no file.
+        [[nodiscard]] std::uint64_t dataFileInode(std::string const& domainPath, util::Uuid const& flowId) const;
+        /// False for a data file that was re-opened less than 2 s ago: MXL
+        /// reports a file that another tool copied, and nobody writes, as
+        /// re-created at every read.
+        [[nodiscard]] bool mayReopen(std::uint64_t inode, std::uint64_t nowNs) const;
         void waitForWork(std::chrono::milliseconds timeout);
         /// Supervisor: logs once per bring-up how the card's playback clock
         /// steps (stream_time_granularity).
@@ -207,7 +220,9 @@ namespace mxldl::channel
         std::condition_variable _wake;
         std::atomic<bool> _reopenRequested{false};
         ReopenSchedule _reopen; // supervisor thread only
+        bool _sourceUnavailable = false; // the last bring-up failed because of the source; supervisor thread only
         bool _reopenDegraded = false; // supervisor thread only
+        std::map<std::uint64_t, std::uint64_t> _reopenedFiles; // inode, steady ns of the last re-open; supervisor thread only
 
         // Source stalls (§2.4): flags under _callbackMutex, clock atomics for
         // the supervisor.

@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace mxldl::ops
 {
@@ -54,6 +55,9 @@ namespace mxldl::ops
     private:
         void acceptLoop();
         void handleConnection(int fd);
+        /// Ends the connection that has waited longest for its request; false when none waits.
+        bool dropOldestWaiting();
+        void stopWaiting(int fd);
 
         int _port;
         HttpHandler _handler;
@@ -62,6 +66,8 @@ namespace mxldl::ops
         std::atomic<bool> _running{false};
         std::thread _thread;
         std::atomic<int> _active{0}; // connections being served right now (one thread each)
+        std::mutex _waitingMu;
+        std::vector<int> _waiting; // connections whose request is not complete yet, oldest first
         std::mutex _handlerMu; // the handler runs one request at a time, as before
     };
 }

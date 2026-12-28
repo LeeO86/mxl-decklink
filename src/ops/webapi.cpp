@@ -12,7 +12,9 @@
 #include <mxl/mxl.h>
 
 #include "mxlbridge/domainscan.hpp"
+#include "nmos/routing.hpp"
 #include "ops/webui_generated.hpp"
+#include "util/json.hpp"
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
 #include "version.hpp"
@@ -401,7 +403,7 @@ namespace mxldl::ops
     HttpResponse WebService::apiConfigPut(HttpRequest const& req)
     {
         picojson::value root;
-        std::string const err = picojson::parse(root, req.body);
+        std::string const err = json::parse(root, req.body);
         if (!err.empty() || !root.is<picojson::object>())
         {
             return jsonError(400, "body must be a JSON object: {\"set\": {KEY: value}, \"unset\": [KEY]}");
@@ -464,6 +466,7 @@ namespace mxldl::ops
             return jsonError(400, "nothing to change");
         }
 
+        auto const before = _store.effectiveConfig();
         auto result = _store.update(changes);
         if (std::holds_alternative<std::string>(result))
         {
@@ -474,7 +477,7 @@ namespace mxldl::ops
         // §7.5.3: apply per-channel changes live; flag global changes.
         bool restartRequired = !config::globalPartEquals(update.config, _activeCfg);
 
-        auto applyResult = _channels.applyChannels(update.config.channels);
+        auto applyResult = _channels.applyChannels(nmosroute::keepRoutes(before.channels, update.config.channels, _channels.channelConfigs()));
         if (std::holds_alternative<std::string>(applyResult))
         {
             // Persisted but not applicable to this card — surface clearly.
@@ -532,7 +535,7 @@ namespace mxldl::ops
     HttpResponse WebService::apiDomainsPost(HttpRequest const& req)
     {
         picojson::value root;
-        std::string const err = picojson::parse(root, req.body);
+        std::string const err = json::parse(root, req.body);
         if (!err.empty() || !root.is<picojson::object>())
         {
             return jsonError(400, "body must be a JSON object: {path, label, description?, history_ms?}");

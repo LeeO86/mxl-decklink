@@ -119,11 +119,21 @@ namespace mxldl::ops
             int const fd = ::accept4(_listenFd, nullptr, nullptr, SOCK_CLOEXEC);
             if (fd < 0)
             {
+                // Without a free file descriptor poll() returns at once again.
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
             // Each connection on its own thread: before, one at a time, so a client that sent
             // nothing held every request for the read timeout, and one that read its reply slowly
-            // held them with no limit.
+            // held them with no limit. When all are taken, the one that has waited longest for its
+            // request makes room, so clients that send nothing cannot take /livez away.
+            if (_active.load() >= kMaxConnections && dropOldestWaiting())
+            {
+                for (int i = 0; i < 100 && _active.load() >= kMaxConnections; ++i)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
             if (_active.load() >= kMaxConnections)
             {
                 static constexpr char kBusy[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -132,12 +142,35 @@ namespace mxldl::ops
                 continue;
             }
             ++_active;
+            {
+                std::lock_guard const lock{_waitingMu};
+                _waiting.push_back(fd);
+            }
             std::thread([this, fd] {
                 handleConnection(fd);
+                stopWaiting(fd);
                 ::close(fd);
                 --_active;
             }).detach();
         }
+    }
+
+    bool HttpServer::dropOldestWaiting()
+    {
+        std::lock_guard const lock{_waitingMu};
+        if (_waiting.empty())
+        {
+            return false;
+        }
+        ::shutdown(_waiting.front(), SHUT_RDWR); // its thread wakes up and closes it
+        _waiting.erase(_waiting.begin());
+        return true;
+    }
+
+    void HttpServer::stopWaiting(int fd)
+    {
+        std::lock_guard const lock{_waitingMu};
+        std::erase(_waiting, fd);
     }
 
     std::optional<std::string> HttpRequest::queryParam(std::string const& name) const
@@ -233,6 +266,8 @@ namespace mxldl::ops
                 }
             }
         }
+
+        stopWaiting(fd);
 
         HttpResponse resp;
         std::size_t const lineEnd = request.find("\r\n");

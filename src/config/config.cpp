@@ -9,6 +9,7 @@
 #include <picojson/picojson.h>
 
 #include "util/hostaddr.hpp"
+#include "util/json.hpp"
 #include "util/threading.hpp"
 
 namespace mxldl::config
@@ -858,8 +859,7 @@ namespace mxldl::config
         {
             picojson::value root;
             std::string const text = *v;
-            auto cursor = text.begin();
-            auto const err = picojson::parse(root, cursor, text.end());
+            auto const err = json::parse(root, text);
             if (!err.empty() || !root.is<picojson::object>())
             {
                 fail("NMOS_TAGS: expected a JSON object of tag name to array of strings");
