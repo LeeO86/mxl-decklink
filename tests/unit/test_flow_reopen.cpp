@@ -728,7 +728,9 @@ namespace
         static fs::path root()
         {
             std::error_code ec;
-            return fs::is_directory("/dev/shm", ec) ? fs::path("/dev/shm") : fs::temp_directory_path();
+            // An image build has 64 MiB there, too little for a 1080 flow (55 MiB) next to its successor.
+            auto const room = fs::space("/dev/shm", ec);
+            return !ec && room.available >= 256U * 1024 * 1024 ? fs::path("/dev/shm") : fs::temp_directory_path();
         }
 
         explicit Rig(char const* name)
