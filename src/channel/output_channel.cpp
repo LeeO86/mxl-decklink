@@ -7,6 +7,7 @@
 #include <string>
 
 #include <mxl/time.h>
+#include <sys/stat.h>
 
 #include "mxlbridge/domainscan.hpp"
 #include "util/audioconv.hpp"
@@ -1479,6 +1480,19 @@ namespace mxldl::channel
         }
     }
 
+    std::uint64_t OutputChannel::dataFileInode(std::string const& domainPath, util::Uuid const& flowId) const
+    {
+        auto const file = domainPath + "/" + flowId.toString() + ".mxl-flow/data";
+        struct stat st{};
+        return ::stat(file.c_str(), &st) == 0 ? st.st_ino : 0;
+    }
+
+    bool OutputChannel::mayReopen(std::uint64_t inode, std::uint64_t nowNs) const
+    {
+        auto const last = _reopenedFiles.find(inode);
+        return last == _reopenedFiles.end() || nowNs >= last->second + 2'000'000'000ULL;
+    }
+
     void OutputChannel::reopenInvalidReaders()
     {
         auto const now = steadyNowNs();
@@ -1577,13 +1591,21 @@ namespace mxldl::channel
         bool formatChanged = false;
         std::unique_ptr<mxlbridge::VideoReader> newVideo;
         std::vector<std::pair<std::size_t, std::unique_ptr<mxlbridge::AudioReader>>> newAudio;
+        std::vector<std::uint64_t> opened; // data files
         if (wantVideo)
         {
             try
             {
-                newVideo = std::make_unique<mxlbridge::VideoReader>(readerDomain(readerPath(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId)), _cfg.videoFlowId.toString());
+                auto const path = readerPath(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId);
+                auto const inode = dataFileInode(path, _cfg.videoFlowId);
+                if (!mayReopen(inode, now))
+                {
+                    throw std::runtime_error("the data file of the video flow is still the one MXL reported as invalid");
+                }
+                newVideo = std::make_unique<mxlbridge::VideoReader>(readerDomain(path), _cfg.videoFlowId.toString());
                 // The frame rate also tells progressive from interlaced
                 // (the same grain rate in MXL).
+                opened.push_back(inode);
                 formatChanged = formatChanged || !sameVideoFormat(newVideo->configInfo(), _videoConfig) || !sameRate(newVideo->grainRate(), _videoRate);
             }
             catch (std::exception const& e)
@@ -1596,14 +1618,27 @@ namespace mxldl::channel
             auto const& af = _audioFlows[slot];
             try
             {
-                auto reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(readerPath(af.cfg.readerDomainPath, af.cfg.readerDomainId, af.cfg.flowId)), af.cfg.flowId.toString());
+                auto const path = readerPath(af.cfg.readerDomainPath, af.cfg.readerDomainId, af.cfg.flowId);
+                auto const inode = dataFileInode(path, af.cfg.flowId);
+                if (!mayReopen(inode, now))
+                {
+                    throw std::runtime_error("the data file of an audio flow is still the one MXL reported as invalid");
+                }
+                auto reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(path), af.cfg.flowId.toString());
                 formatChanged = formatChanged || !sameAudioFormat(reader->configInfo(), af.config);
                 newAudio.emplace_back(slot, std::move(reader));
+                opened.push_back(inode);
             }
             catch (std::exception const& e)
             {
                 error = e.what();
             }
+        }
+
+        std::erase_if(_reopenedFiles, [now](auto const& e) { return now >= e.second + 2'000'000'000ULL; });
+        for (auto const inode : opened)
+        {
+            _reopenedFiles[inode] = now;
         }
 
         if (formatChanged)

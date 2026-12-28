@@ -103,6 +103,12 @@ namespace mxldl::channel
         /// Supervisor thread: release the invalid readers and open them again
         /// for the same flow ids.
         void reopenInvalidReaders();
+        /// 0 when there is no file.
+        [[nodiscard]] std::uint64_t dataFileInode(std::string const& domainPath, util::Uuid const& flowId) const;
+        /// False for a data file that was re-opened less than 2 s ago: MXL
+        /// reports a file that another tool copied, and nobody writes, as
+        /// re-created at every read.
+        [[nodiscard]] bool mayReopen(std::uint64_t inode, std::uint64_t nowNs) const;
         /// Supervisor thread: after 1 s without a signal, and then every
         /// second, looks for the flow in the other directories with the same
         /// domain id (an origin and its mirror) and goes on with the one where
@@ -221,6 +227,7 @@ namespace mxldl::channel
         ReopenSchedule _reopen; // supervisor thread only
         bool _sourceUnavailable = false; // the last bring-up failed because of the source; supervisor thread only
         bool _reopenDegraded = false; // supervisor thread only
+        std::map<std::uint64_t, std::uint64_t> _reopenedFiles; // inode, steady ns of the last re-open; supervisor thread only
 
         // followLiveFlows(), supervisor thread only.
         std::uint64_t _nextLookNs = 0;
