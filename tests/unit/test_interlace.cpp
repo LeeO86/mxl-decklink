@@ -36,9 +36,7 @@ namespace
     fs::path testRoot()
     {
         std::error_code ec;
-        // An image build has 64 MiB there, too little for a 1080 flow (55 MiB) next to its successor.
-        auto const room = fs::space("/dev/shm", ec);
-        return !ec && room.available >= 256U * 1024 * 1024 ? fs::path("/dev/shm") : fs::temp_directory_path();
+        return fs::is_directory("/dev/shm", ec) ? fs::path("/dev/shm") : fs::temp_directory_path();
     }
 
     /// A frame whose every byte of line r is the low byte of r * 7 + column.
