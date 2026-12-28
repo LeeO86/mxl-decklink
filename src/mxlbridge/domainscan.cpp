@@ -15,6 +15,7 @@
 #include <mxl/mxl.h>
 #include <mxl/time.h>
 
+#include "util/json.hpp"
 #include "util/logging.hpp"
 #include "util/uuid.hpp"
 
@@ -37,7 +38,7 @@ namespace mxldl::mxlbridge
                 return std::nullopt;
             }
             picojson::value root;
-            if (!picojson::parse(root, in).empty() || !root.is<picojson::object>())
+            if (!json::parse(root, in).empty() || !root.is<picojson::object>())
             {
                 return std::nullopt;
             }

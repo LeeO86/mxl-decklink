@@ -14,6 +14,7 @@
 #include "mxlbridge/domainscan.hpp"
 #include "nmos/routing.hpp"
 #include "ops/webui_generated.hpp"
+#include "util/json.hpp"
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
 #include "version.hpp"
@@ -402,7 +403,7 @@ namespace mxldl::ops
     HttpResponse WebService::apiConfigPut(HttpRequest const& req)
     {
         picojson::value root;
-        std::string const err = picojson::parse(root, req.body);
+        std::string const err = json::parse(root, req.body);
         if (!err.empty() || !root.is<picojson::object>())
         {
             return jsonError(400, "body must be a JSON object: {\"set\": {KEY: value}, \"unset\": [KEY]}");
@@ -534,7 +535,7 @@ namespace mxldl::ops
     HttpResponse WebService::apiDomainsPost(HttpRequest const& req)
     {
         picojson::value root;
-        std::string const err = picojson::parse(root, req.body);
+        std::string const err = json::parse(root, req.body);
         if (!err.empty() || !root.is<picojson::object>())
         {
             return jsonError(400, "body must be a JSON object: {path, label, description?, history_ms?}");

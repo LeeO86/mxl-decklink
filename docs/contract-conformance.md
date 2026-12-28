@@ -80,7 +80,7 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | HLT-1 | met | Only the heartbeat of the process counts (§7.1). |
 | HLT-2 | met | `tests/integration/platform-lifecycle.sh`. |
 | HLT-3 | met | `tests/integration/smoke.sh`: 200 without an SDI signal. |
-| HLT-4 | met | `tests/integration/slow_client.py`. Not measured under full load. |
+| HLT-4 | met | `tests/integration/slow_client.py`; 1200 connections that send nothing (by hand). Not measured under full load. |
 | HLT-5 | gap | While the card cannot be opened (up to 10 tries, some minutes) the web server is not up yet, so `/livez` does not answer. |
 | HLT-6 | gap | 75, 78 and 143 as in the contract, tested with the image. One more code: 2, when another program changes the card profile. The entry point ends with 78 when `/dev/blackmagic` is missing, although a retry can help. |
 | SHD-1 | met | 143 after less than 1 s in the lab, node deleted, then the domain removed; `tests/integration/platform-lifecycle.sh`. |

@@ -20,6 +20,8 @@
 - The deployment examples drop all capabilities. `SYS_NICE` and `IPC_LOCK` never had an effect for the non-root user, and `RT_SCHED=true` without an rtprio limit only logged a warning.
 - Releases: a `v*` tag must match the version, the changelog and the deploy file, is never pushed twice, and creates the GitHub release with the image digest and the Kubernetes example.
 - New: `docs/contract-conformance.md`.
+- **A request with very deep JSON could end the process.** JSON nested deeper than 64 levels is now refused with an error (HTTP 400), also in files and in `NMOS_TAGS`.
+- **Many open connections that send nothing no longer take `/livez`, `/readyz` and the web UI away.** All 32 places could be taken for 3 s at a time; now the connection that has waited longest for its request makes room for a new one.
 
 ## 1.0.8
 
