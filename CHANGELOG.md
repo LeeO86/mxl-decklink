@@ -8,6 +8,8 @@
 - **Copied flow files no longer keep an output busy.** MXL reports flow files that another tool copied, and nobody writes, as re-created at every read; the output opened them again 25 times a second. It now opens the same file at most every 2 s.
 - **An output plays again within 3 s when its source comes back after a long time.** When the output started before its source, or a route pointed to a flow that was not there, the pause between two tries grew to 10 s. It is now 1 s at most while only the source is missing.
 - **A source with another frame rate or frame size than the output's video mode is refused with the reason** (`output_format_mismatch`, channel state `failed`) instead of being sent to the card. Before, a source that came back at half the rate was played with stalls and broken audio, and one with another frame size as a broken picture. The right source plays again as soon as it is there.
+- **A request with very deep JSON could end the process.** JSON nested deeper than 64 levels is now refused with an error (HTTP 400), also in files and in `NMOS_TAGS`.
+- **Many open connections that send nothing no longer take `/livez`, `/readyz` and the web UI away.** All 32 places could be taken for 3 s at a time; now the connection that has waited longest for its request makes room for a new one.
 
 ## 1.0.8
 

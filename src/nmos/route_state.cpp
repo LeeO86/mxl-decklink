@@ -12,6 +12,7 @@
 
 #include <picojson/picojson.h>
 
+#include "util/json.hpp"
 #include "util/logging.hpp"
 #include "util/uuid.hpp"
 
@@ -150,7 +151,7 @@ namespace mxldl::nmosroute
                 });
         };
         picojson::value root;
-        auto const err = text.str().empty() ? std::string("empty file") : picojson::parse(root, text.str());
+        auto const err = text.str().empty() ? std::string("empty file") : json::parse(root, text.str());
         if (!err.empty() || !root.is<picojson::object>())
         {
             setAside(err.empty() ? std::string("not a JSON object") : err);

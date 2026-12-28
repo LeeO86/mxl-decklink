@@ -8,6 +8,7 @@
 #include <picojson/picojson.h>
 #include <unistd.h>
 
+#include "util/json.hpp"
 #include "util/logging.hpp"
 
 namespace mxldl::config
@@ -66,7 +67,7 @@ namespace mxldl::config
             throw ConfigError("MXL_CONFIG_FILE: cannot read " + *_filePath);
         }
         picojson::value root;
-        std::string const err = picojson::parse(root, in);
+        std::string const err = json::parse(root, in);
         if (!err.empty())
         {
             throw ConfigError("MXL_CONFIG_FILE: invalid JSON in " + *_filePath + ": " + err);
@@ -368,7 +369,7 @@ namespace mxldl::config
     std::variant<ConfigStore::UpdateResult, std::string> ConfigStore::importDocument(std::string const& document)
     {
         picojson::value root;
-        auto const err = picojson::parse(root, document);
+        auto const err = json::parse(root, document);
         if (!err.empty() || !root.is<picojson::object>())
         {
             return std::string("body must be a JSON object with a settings object");

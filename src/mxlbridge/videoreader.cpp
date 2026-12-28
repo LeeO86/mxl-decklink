@@ -9,6 +9,7 @@
 #include <picojson/picojson.h>
 
 #include "util/interlace.hpp"
+#include "util/json.hpp"
 #include "util/logging.hpp"
 
 namespace mxldl::mxlbridge
@@ -41,7 +42,7 @@ namespace mxldl::mxlbridge
         }
         picojson::value root;
         bool parsed = false;
-        if (status2 == MXL_STATUS_OK && picojson::parse(root, std::string(def.data())).empty() && root.is<picojson::object>())
+        if (status2 == MXL_STATUS_OK && json::parse(root, std::string(def.data())).empty() && root.is<picojson::object>())
         {
             auto const& obj = root.get<picojson::object>();
             auto const mode = obj.find("interlace_mode");
