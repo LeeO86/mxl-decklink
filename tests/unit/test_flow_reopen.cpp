@@ -1899,3 +1899,35 @@ TEST_CASE("an output at 59.94 and 29.97 frames/s plays its audio: blocks on the 
         video.reset();
     }
 }
+
+TEST_CASE("flow files copied by another tool, which nobody writes, are not re-opened at every frame")
+{
+    Rig rig("copied");
+    rig.withAudio();
+    auto const flow = rig.path / (rig.video.id.toString() + ".mxl-flow");
+    auto const copy = fs::path(rig.path.string() + "-copy");
+    fs::remove_all(copy);
+    auto video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+    auto audio = std::make_unique<AudioSource>(*rig.domain, rig.audio, 0x10000000);
+    std::this_thread::sleep_for(200ms);
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    out.start();
+    REQUIRE(waitUntil([&] { return rig.played->countSince(0, kGen1) >= 10; }, 3s));
+
+    fs::copy(flow, copy, fs::copy_options::recursive);
+    video.reset();
+    fs::remove_all(flow);
+    fs::rename(copy, flow);
+    std::this_thread::sleep_for(1s);
+    auto const reopens = rig.reopens();
+    std::this_thread::sleep_for(4s);
+    MESSAGE("re-opened " << rig.reopens() - reopens << " times in 4 s");
+    CHECK(rig.reopens() - reopens <= 3);
+
+    // A real writer comes back.
+    fs::remove_all(flow);
+    video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen2);
+    auto const frames = rig.played->frameCount();
+    CHECK(waitUntil([&] { return rig.played->countSince(frames, kGen2) >= 10; }, 3s));
+    out.stop();
+}
