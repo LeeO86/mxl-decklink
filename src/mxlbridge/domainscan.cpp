@@ -309,6 +309,39 @@ namespace mxldl::mxlbridge
                ::mxlIndexToTimestamp(&info->config.common.grainRate, info->runtime.headIndex) + 500'000'000ULL > ::mxlGetTime();
     }
 
+    void prepareOwnFlow(OutputDomainSpec const& spec, std::string const& flowId)
+    {
+        if (!spec.id)
+        {
+            return;
+        }
+        std::error_code ec;
+        if (!fs::exists(fs::path(spec.path) / kDomainDefFile, ec))
+        {
+            log::warn("mxl_domain_created_again", {{"path", spec.path}, {"details", "domain_def.json was removed while the function runs"}});
+        }
+        (void)adoptOutputDomain(spec);
+        auto const dir = fs::path(spec.path) / (flowId + kFlowSuffix);
+        if (fs::is_directory(dir, ec) && !fs::exists(dir / "data", ec))
+        {
+            log::warn("mxl_flow_leftover_removed", {{"path", dir.string()}});
+            fs::remove_all(dir, ec);
+        }
+    }
+
+    bool hasActiveWriter(std::string const& domainPath)
+    {
+        std::error_code ec;
+        for (fs::directory_iterator it(domainPath, ec), end; !ec && it != end; it.increment(ec))
+        {
+            if (it->path().extension() == kFlowSuffix && flowActive(it->path() / "data"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     std::optional<std::string> removeOutputDomain(std::string const& domainPath, std::string const& id)
     {
         fs::path const dir(domainPath);
@@ -316,6 +349,10 @@ namespace mxldl::mxlbridge
         if (!def || getString(*def, "id") != id)
         {
             return "domain_def.json no longer has the id " + id;
+        }
+        if (hasActiveWriter(domainPath))
+        {
+            return "another process writes a flow in it";
         }
         std::error_code ec;
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))

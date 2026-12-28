@@ -319,6 +319,25 @@ namespace mxldl::nmosnode
             return std::nullopt;
         }
 
+        /// Why a sender cannot write `flowId`: another sender of this node has it.
+        std::optional<std::string> flowTaken(std::vector<config::ChannelConfig> const& cfgs, nmosroute::Activation const& activation)
+        {
+            auto const wanted = activation.flowId ? util::parseUuid(*activation.flowId) : std::nullopt;
+            if (!wanted || !isSender(activation.legId))
+            {
+                return std::nullopt;
+            }
+            for (auto const& leg : legs)
+            {
+                if (leg.sender && leg.id != activation.legId &&
+                    (currentFlow(leg.id) == wanted->toString() || configuredFlow(cfgs, leg.id) == wanted->toString()))
+                {
+                    return "mxl_flow_id " + wanted->toString() + " is used by sender " + leg.id;
+                }
+            }
+            return std::nullopt;
+        }
+
         // MXL domains below the scan path, the own output domain always among them.
         void refreshDomains()
         {
@@ -331,7 +350,7 @@ namespace mxldl::nmosnode
                     continue;
                 }
                 found.push_back(nmosroute::DomainBinding{*d.id, d.path});
-                if (d.path == primaryDomainPath || *d.id == primaryDomainId)
+                if (d.path == primaryDomainPath)
                 {
                     sawPrimary = true;
                 }
@@ -663,8 +682,12 @@ namespace mxldl::nmosnode
                 }
                 tagGroup(flow, ch->groupHint.empty() ? ch->label : ch->groupHint,
                     leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data");
+                // Two senders that swap their ids: the new id is still the other one's flow, and the
+                // old id is already the other one's new flow.
+                nmos::erase_resource(model->node_resources, us(flowId));
                 insert(*model, model->node_resources, std::move(flow));
-                if (!oldFlow.empty())
+                if (auto const old = nmos::find_resource(model->node_resources, {oldFlow, nmos::types::flow});
+                    old != model->node_resources.end() && old->has_data() && old->data.at(U("source_id")).as_string() == us(leg.sourceId))
                 {
                     nmos::erase_resource(model->node_resources, oldFlow);
                 }
@@ -724,10 +747,10 @@ namespace mxldl::nmosnode
             {
                 return;
             }
-            auto edited = cfg;
-            edited.channels = cfgs;
             auto const known = knownDomains();
             std::lock_guard const guard{modelMu};
+            auto edited = cfg;
+            edited.channels = cfgs;
             if (model == nullptr)
             {
                 return;
@@ -865,59 +888,81 @@ namespace mxldl::nmosnode
                     job = std::move(jobs.front());
                     jobs.pop();
                 }
-                auto cfgs = channels.channelConfigs();
-                refreshDomains(); // domains come and go after the start
-                auto const known = knownDomains();
-                auto activation = job.activation;
-                bool const sender = isSender(activation.legId);
-                if (sender && activation.flowId && *activation.flowId == currentFlow(activation.legId))
+                try
                 {
-                    // The flow it writes now. After a format change that id is
-                    // derived from the configured one, which stays.
-                    activation.flowId = configuredFlow(cfgs, activation.legId);
+                    runJob(job);
                 }
-                if (auto const err = nmosroute::applyActivation(cfgs, legs, activation, known, primaryDomainPath))
+                catch (std::exception const& ex)
                 {
-                    log::error("nmos_activation_rejected", {{"leg", job.activation.legId}, {"details", *err}});
-                    continue;
+                    log::error("nmos_activation_failed", {{"leg", job.activation.legId}, {"details", ex.what()}});
                 }
-                auto const applied = channels.applyChannels(cfgs);
-                if (std::holds_alternative<std::string>(applied))
-                {
-                    log::error("nmos_activation_apply_failed", {{"leg", job.activation.legId}, {"details", std::get<std::string>(applied)}});
-                }
-                else
-                {
-                    log::info("nmos_activation_applied",
-                        {
-                            {"leg", job.activation.legId},
-                            {"master_enable", job.activation.masterEnable},
-                            {"domain_id", job.activation.domainId},
-                            {"flow_id", job.activation.flowId.value_or("")},
-                        });
-                    for (auto const index : std::get<channel::ChannelManager::ApplyResult>(applied).restarted)
+            }
+        }
+
+        void runJob(Job const& job)
+        {
+            auto cfgs = channels.channelConfigs();
+            refreshDomains(); // domains come and go after the start
+            auto const known = knownDomains();
+            auto activation = job.activation;
+            bool const sender = isSender(activation.legId);
+            if (sender && activation.flowId && *activation.flowId == currentFlow(activation.legId))
+            {
+                // The flow it writes now. After a format change that id is
+                // derived from the configured one, which stays.
+                std::lock_guard const guard{modelMu}; // cfg
+                activation.flowId = configuredFlow(cfgs, activation.legId);
+            }
+            std::optional<std::string> err;
+            {
+                std::lock_guard const guard{modelMu}; // cfg
+                err = flowTaken(cfgs, activation);
+            }
+            if (!err)
+            {
+                err = nmosroute::applyActivation(cfgs, legs, activation, known, primaryDomainPath);
+            }
+            if (err)
+            {
+                log::error("nmos_activation_rejected", {{"leg", job.activation.legId}, {"details", *err}});
+                return;
+            }
+            auto const applied = channels.applyChannels(cfgs);
+            if (std::holds_alternative<std::string>(applied))
+            {
+                log::error("nmos_activation_apply_failed", {{"leg", job.activation.legId}, {"details", std::get<std::string>(applied)}});
+            }
+            else
+            {
+                log::info("nmos_activation_applied",
                     {
-                        senderFlowsRestarted(cfgs, index);
+                        {"leg", job.activation.legId},
+                        {"master_enable", job.activation.masterEnable},
+                        {"domain_id", job.activation.domainId},
+                        {"flow_id", job.activation.flowId.value_or("")},
+                    });
+                for (auto const index : std::get<channel::ChannelManager::ApplyResult>(applied).restarted)
+                {
+                    senderFlowsRestarted(cfgs, index);
+                }
+                {
+                    std::lock_guard const guard{modelMu};
+                    if (model != nullptr)
+                    {
+                        auto lock = model->write_lock();
+                        cfg.channels = cfgs;
                     }
+                }
+                saveActivation(job, known);
+                if (persist)
+                {
+                    try
                     {
-                        std::lock_guard const guard{modelMu};
-                        if (model != nullptr)
-                        {
-                            auto lock = model->write_lock();
-                            cfg.channels = cfgs;
-                        }
+                        persist();
                     }
-                    saveActivation(job, known);
-                    if (persist)
+                    catch (std::exception const& ex)
                     {
-                        try
-                        {
-                            persist();
-                        }
-                        catch (std::exception const& ex)
-                        {
-                            log::warn("nmos_activation_persist_failed", {{"details", ex.what()}});
-                        }
+                        log::warn("nmos_activation_persist_failed", {{"details", ex.what()}});
                     }
                 }
             }
@@ -944,7 +989,8 @@ namespace mxldl::nmosnode
             saved.sender = isSender(saved.legId);
             saved.masterEnable = job.activation.masterEnable;
             saved.domainId = job.activation.domainId;
-            if (auto const* d = nmosroute::findDomain(known, saved.domainId, saved.sender ? std::nullopt : job.activation.flowId))
+            if (auto const* d = nmosroute::findDomain(known, saved.domainId, saved.sender ? std::nullopt : job.activation.flowId,
+                    saved.sender ? primaryDomainPath : std::string()))
             {
                 saved.domainPath = d->path;
             }
@@ -1028,10 +1074,6 @@ namespace mxldl::nmosnode
         void checkPatch(nmos::resource const& connection, web::json::value const& staged)
         {
             auto activation = readActivation(connection, staged);
-            if (!activation.masterEnable)
-            {
-                return;
-            }
             bool const sender = connection.type == nmos::types::sender;
             if (activation.domainId.empty() || activation.domainId == "auto")
             {
@@ -1044,7 +1086,12 @@ namespace mxldl::nmosnode
             }
             refreshDomains();
             auto channelsCopy = cfg.channels;
-            if (auto const err = nmosroute::applyActivation(channelsCopy, legs, activation, knownDomains(), primaryDomainPath))
+            auto err = flowTaken(cfg.channels, activation);
+            if (!err)
+            {
+                err = nmosroute::applyActivation(channelsCopy, legs, activation, knownDomains(), primaryDomainPath);
+            }
+            if (err)
             {
                 log::warn("nmos_patch_refused", {{"leg", activation.legId}, {"details", *err}});
                 throw web::json::json_exception(us(*err));

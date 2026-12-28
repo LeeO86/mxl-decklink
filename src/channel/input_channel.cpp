@@ -6,6 +6,7 @@
 
 #include <mxl/time.h>
 
+#include "mxlbridge/domainscan.hpp"
 #include "util/audioconv.hpp"
 #include "util/interlace.hpp"
 #include "util/logging.hpp"
@@ -325,9 +326,16 @@ namespace mxldl::channel
         std::optional<util::Uuid> const& ancId)
     {
         std::lock_guard const lock{_writerMutex};
+        auto const prepare = [this](util::Uuid const& id) {
+            mxlbridge::prepareOwnFlow({_globalCfg.domainPath,
+                                          _globalCfg.outputDomainId.empty() ? std::nullopt : std::optional<std::string>(_globalCfg.outputDomainId),
+                                          _globalCfg.historyDurationNs},
+                id.toString());
+        };
 
         if (_cfg.videoMxlActive && !videoId.isNil())
         {
+            prepare(videoId);
             mxlbridge::VideoFlowParams vp;
             vp.id = videoId;
             vp.label = _cfg.videoFlowLabel.empty() ? _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-video" : _cfg.videoFlowLabel;
@@ -370,6 +378,7 @@ namespace mxldl::channel
                 {
                     continue; // nil rejected at config time; mxlActive is the IS-05 master_enable
                 }
+                prepare(id);
                 mxlbridge::AudioFlowParams ap;
                 ap.id = id;
                 ap.label = afCfg.label.empty() ? _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-audio" + std::to_string(afCfg.index + 1)
@@ -391,6 +400,7 @@ namespace mxldl::channel
 
         if (_cfg.ancEnable && _cfg.ancMxlActive && ancId && !ancId->isNil())
         {
+            prepare(*ancId);
             mxlbridge::AncFlowParams np;
             np.id = *ancId;
             np.label = _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-anc";

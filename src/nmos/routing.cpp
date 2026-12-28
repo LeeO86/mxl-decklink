@@ -50,7 +50,8 @@ namespace mxldl::nmosroute
         }
     }
 
-    DomainBinding const* findDomain(std::vector<DomainBinding> const& domains, std::string const& id, std::optional<std::string> const& flowId)
+    DomainBinding const* findDomain(std::vector<DomainBinding> const& domains, std::string const& id, std::optional<std::string> const& flowId,
+        std::string const& inUse)
     {
         DomainBinding const* best = nullptr;
         std::optional<std::uint64_t> bestHead;
@@ -59,6 +60,10 @@ namespace mxldl::nmosroute
             if (d.id != id)
             {
                 continue;
+            }
+            if (d.path == inUse && (!flowId || mxlbridge::flowIsLive(d.path, *flowId)))
+            {
+                return &d;
             }
             // An empty optional is less than any head.
             auto const head = flowId ? mxlbridge::flowHead(d.path, *flowId) : std::nullopt;
@@ -164,7 +169,24 @@ namespace mxldl::nmosroute
             return "channel " + std::to_string(leg->channelIndex) + " is no longer configured";
         }
 
-        auto const* domain = findDomain(domains, activation.domainId, leg->sender ? std::nullopt : activation.flowId);
+        // A sender writes the own domain, whatever other directory has its id; a receiver stays
+        // with the directory it reads while that one is live.
+        std::string inUse = leg->sender ? primaryDomainPath : channel->readerDomainPath;
+        if (leg->kind == LegKind::Audio && !leg->sender)
+        {
+            for (auto const& af : channel->audioFlows)
+            {
+                if (af.index == leg->audioIndex)
+                {
+                    inUse = af.readerDomainPath;
+                }
+            }
+        }
+        if (inUse.empty())
+        {
+            inUse = primaryDomainPath;
+        }
+        auto const* domain = findDomain(domains, activation.domainId, leg->sender ? std::nullopt : activation.flowId, inUse);
         if (activation.masterEnable && domain == nullptr)
         {
             return "mxl_domain_id " + activation.domainId + " is not a domain mounted in this process";

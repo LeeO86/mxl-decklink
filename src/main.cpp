@@ -471,7 +471,11 @@ int main()
             }
             else
             {
-                if (auto const err = mxldl::mxlbridge::removeOutputDomain(domainPath, cfg.outputDomainId))
+                if (mxldl::mxlbridge::hasActiveWriter(domainPath))
+                {
+                    mxldl::log::info("domain_cleanup_skipped", {{"path", domainPath}, {"details", "another instance writes this domain"}});
+                }
+                else if (auto const err = mxldl::mxlbridge::removeOutputDomain(domainPath, cfg.outputDomainId))
                 {
                     mxldl::log::error("mxl_cleanup_failed", {{"path", domainPath}, {"details", *err}});
                 }

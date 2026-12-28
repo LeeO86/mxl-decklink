@@ -100,8 +100,17 @@ namespace mxldl::mxlbridge
     /// "domain_id_mismatch:" means the configured id does not match the file.
     [[nodiscard]] std::string adoptOutputDomain(OutputDomainSpec const& spec);
 
+    /// Before the own flow is written: makes the own domain again when somebody
+    /// removed it, and removes a leftover directory of the flow without a data
+    /// file, on which MXL's writer would fail for ever.
+    void prepareOwnFlow(OutputDomainSpec const& spec, std::string const& flowId);
+
+    /// True when a process has a flow of this domain open for writing.
+    [[nodiscard]] bool hasActiveWriter(std::string const& domainPath);
+
     /// Removes the own output domain at a clean stop. Reads the id again first:
-    /// a directory that now has another id, or holds another domain, stays.
+    /// a directory that now has another id, holds another domain, or a flow that another
+    /// process writes, stays.
     /// Returns why it was not removed.
     [[nodiscard]] std::optional<std::string> removeOutputDomain(std::string const& domainPath, std::string const& id);
 

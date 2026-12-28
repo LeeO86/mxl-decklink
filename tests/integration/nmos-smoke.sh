@@ -180,6 +180,8 @@ gone = "deadbeef-0000-4000-8000-000000000000"
 refused("receivers", video["id"], {"mxl_domain_id": gone, "mxl_flow_id": "5fbec3b1-1b0f-417d-9059-8b94a47197ed"})
 refused("receivers", video["id"], {"mxl_flow_id": None})
 refused("senders", sender["id"], {"mxl_domain_id": gone})
+other = next(s for s in get("/x-nmos/node/v1.3/senders") if s["id"] != sender["id"])
+refused("senders", sender["id"], {"mxl_flow_id": other["flow_id"]})  # another sender writes it
 PY
 say "unusable PATCHes are refused with 400"
 

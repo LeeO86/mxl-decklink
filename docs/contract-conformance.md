@@ -2,7 +2,7 @@
 
 How mxl-decklink meets the contract for MXL media functions. Status: met, gap, or not applicable. § means `SPECIFICATION.md`. "Tested with the image" means by hand with the container image and the mock card, not in CI. Nothing here was tested with a real DeckLink card. A SHOULD that is not met is a gap too, with "SHOULD" in the text.
 
-107 met, 23 gaps, 59 not applicable.
+104 met, 26 gaps, 59 not applicable.
 
 | Id | Status | Evidence |
 | --- | --- | --- |
@@ -30,13 +30,13 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | MXL-9 | met | `MXL_HISTORY_DURATION_MS`, 200 ms without it (the name: see CFG-6). |
 | MXL-10 | met | README "What an instance writes and needs". |
 | MXL-11 | met | The hint is at least the samples of one frame, the size of a commit (`src/channel/input_channel.cpp`). Video commits whole grains. |
-| MXL-12 | met | `tests/unit/test_flow_reopen.cpp`: the new picture and the new sound within 3 s. 12 cases with containers, see the pull request. During a gap the last frame is held (the SDI output must not stop) and the channel is `degraded`; there is no time limit for the hold. |
+| MXL-12 | gap | `tests/unit/test_flow_reopen.cpp`: the new picture and the new sound within 3 s. 12 cases with containers, see the pull request. During a gap the last frame is held (the SDI output must not stop) and the channel is `degraded`; there is no time limit for the hold, so a frozen picture can stay (open decision). |
 | MXL-13 | gap | Video: `mxl_decklink_frames_repeated_total{reason}`. Audio stalls are counted (`mxl_decklink_source_stalls_total`), single late or missing audio blocks are not. |
 | MXL-14 | met | `CHx_READ_OFFSET_GRAINS`. |
 | MXL-15 | met | Commit in `docker/Dockerfile` and `.github/workflows/ci.yaml`. |
 | MXL-16 | not applicable | A rule for the whole installation; the commit is in the label `io.dmf.mxl.revision`. |
 | MXL-17 | met | A change of the commit is an entry of its own in `CHANGELOG.md`. |
-| MXL-18 | met | `mxlGarbageCollectFlows` runs on the own domain only. Before the removal the id is read again; a directory with another id or with another domain inside stays (`tests/unit/test_domainscan.cpp`). |
+| MXL-18 | met | `mxlGarbageCollectFlows` runs on the own domain only. Before the removal the id is read again; a directory with another id, with another domain inside or with a flow that another instance writes stays (`tests/unit/test_domainscan.cpp`). |
 | TIM-1 | met | MXL time functions (§3.5). |
 | TIM-2 | not applicable | A gateway, see CLS-5. |
 | TIM-3 | met | Log `timing_untrusted`, `timing_trusted` in `/readyz` and as metric; the start goes on. Not tested on a host with a wrong offset. |
@@ -78,9 +78,9 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | NET-7 | gap | One HTML file without external content, no other ports. SHOULD: the API is called with absolute paths, so it does not work under a sub-path. |
 | NET-8 | not applicable | There are no uploads. |
 | HLT-1 | met | Only the heartbeat of the process counts (§7.1). |
-| HLT-2 | met | `tests/integration/platform-lifecycle.sh`. |
+| HLT-2 | gap | `/readyz` is 200 when `MXL_HEALTH_MIN_HEALTHY_CHANNELS` channels are set up (default 1; an output always counts), so flows of other inputs can still be missing. |
 | HLT-3 | met | `tests/integration/smoke.sh`: 200 without an SDI signal. |
-| HLT-4 | met | `tests/integration/slow_client.py`; 1200 connections that send nothing (by hand). Not measured under full load. |
+| HLT-4 | gap | The web port is fine with 1200 connections that send nothing. The same on `NMOS_PORT` takes `/livez` away until they close: nmos-cpp has no connection limit. |
 | HLT-5 | gap | While the card cannot be opened (up to 10 tries, some minutes) the web server is not up yet, so `/livez` does not answer. |
 | HLT-6 | gap | 75, 78 and 143 as in the contract, tested with the image. One more code: 2, when another program changes the card profile. The entry point ends with 78 when `/dev/blackmagic` is missing, although a retry can help. |
 | SHD-1 | met | 143 after less than 1 s in the lab, node deleted, then the domain removed; `tests/integration/platform-lifecycle.sh`. |

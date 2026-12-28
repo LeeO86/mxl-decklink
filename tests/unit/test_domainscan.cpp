@@ -4,6 +4,10 @@
 
 #include <unistd.h>
 
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+
 #include <doctest/doctest.h>
 
 #include "mxlbridge/domainscan.hpp"
@@ -135,8 +139,32 @@ TEST_CASE("clean-up removes only the own domain")
     CHECK(removeOutputDomain(dir.string(), own)); // holds another domain
     CHECK(fs::exists(dir / "inner" / "domain_def.json"));
     fs::remove(dir / "inner" / "domain_def.json");
+    // Another instance still writes a flow: MXL writers hold a lock on its data file.
+    write(dir / "f.mxl-flow" / "data", "x");
+    int const fd = ::open((dir / "f.mxl-flow" / "data").c_str(), O_RDONLY | O_CLOEXEC);
+    REQUIRE(::flock(fd, LOCK_SH) == 0);
+    CHECK(hasActiveWriter(dir.string()));
+    CHECK(removeOutputDomain(dir.string(), own));
+    CHECK(fs::exists(dir / "f.mxl-flow" / "data"));
+    ::close(fd);
+    CHECK_FALSE(hasActiveWriter(dir.string()));
     CHECK_FALSE(removeOutputDomain(dir.string(), own));
     CHECK_FALSE(fs::exists(dir));
+}
+
+TEST_CASE("before a flow is written, a removed own domain is made again and a flow directory without data goes")
+{
+    TempRoot root;
+    std::string const own = "11111111-1111-4111-8111-111111111111";
+    auto const dir = root.path / "dom";
+    prepareOwnFlow({dir.string(), own, std::nullopt}, "f");
+    CHECK(fs::exists(dir / "domain_def.json"));
+    fs::create_directories(dir / "f.mxl-flow");
+    write(dir / "g.mxl-flow" / "data", "x");
+    prepareOwnFlow({dir.string(), own, std::nullopt}, "f");
+    prepareOwnFlow({dir.string(), own, std::nullopt}, "g");
+    CHECK_FALSE(fs::exists(dir / "f.mxl-flow"));
+    CHECK(fs::exists(dir / "g.mxl-flow" / "data"));
 }
 
 TEST_CASE("domain creation writes markers and enforces containment (§7.6)")

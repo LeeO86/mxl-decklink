@@ -83,6 +83,9 @@ namespace mxldl::channel
         /// Why the source flow cannot be played in the output's video mode
         /// (frame rate or size); nullopt when it can.
         [[nodiscard]] std::optional<std::string> formatMismatch() const;
+        /// True as soon as one of the newest grains can be shown (or there is
+        /// none yet); false when they stay invalid.
+        [[nodiscard]] bool waitForShowableGrain();
         void tearDownStreaming();
         void onFrameCompleted(std::uint64_t frameId, dl::CompletionResult result);
         void onRenderAudio(bool preroll);

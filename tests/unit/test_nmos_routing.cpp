@@ -158,6 +158,24 @@ TEST_CASE("of an origin and its mirror with one domain id, the directory with th
     write("origin", 1100);
     CHECK(nmosroute::findDomain(domains, id, flow)->path == (root / "origin").string());
     CHECK(nmosroute::findDomain(domains, "22222222-2222-4222-8222-222222222222", flow) == nullptr);
+    // The directory in use counts for senders (no flow), and for receivers only while it is live.
+    CHECK(nmosroute::findDomain(domains, id, std::nullopt, root / "mirror")->path == (root / "mirror").string());
+    CHECK(nmosroute::findDomain(domains, id, flow, root / "mirror")->path == (root / "origin").string());
+
+    // A sender goes off and on in its own domain, although a mirror with the same id is listed first.
+    config::ChannelConfig in;
+    in.direction = config::Direction::Input;
+    in.videoFlowId = *util::parseUuid(flow);
+    config::Config cfg;
+    cfg.nmosSeed = "double";
+    cfg.channels = {in};
+    auto const legs = nmosroute::enumerateLegs(cfg, 1);
+    for (bool const on : {false, true})
+    {
+        auto channels = cfg.channels;
+        CHECK_FALSE(nmosroute::applyActivation(channels, legs, {legs[0].id, on, id, flow}, domains, root / "mirror"));
+        CHECK(channels[0].videoMxlActive == on);
+    }
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
 }

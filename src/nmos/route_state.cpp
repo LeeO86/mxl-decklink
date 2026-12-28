@@ -263,7 +263,7 @@ namespace mxldl::nmosroute
             {
                 activation.domainId = s.domainId;
                 activation.flowId = s.flowId;
-                auto const* domain = findDomain(domains, s.domainId, s.flowId);
+                auto const* domain = findDomain(domains, s.domainId, s.sender ? std::nullopt : s.flowId, s.sender ? primaryDomainPath : std::string());
                 if (domain == nullptr && s.masterEnable)
                 {
                     if (s.domainPath.empty())

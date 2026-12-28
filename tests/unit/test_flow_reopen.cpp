@@ -111,6 +111,8 @@ namespace
         std::atomic<bool> streamWholeFrames{false}; // ... in whole frames only
         std::atomic<bool> keepBytes{false}; // keep the last scheduled frame's bytes
         std::vector<std::uint8_t> lastBytes;
+        std::atomic<int> opens{0}; // how often the card's output was opened
+        std::atomic<bool> refuseFrames{false}; // the card takes no frame
         std::uint32_t audioSampleFrames = 0; // of the last audio block
         std::vector<std::uint32_t> audioBlockSizes; // sample frames of every audio block
 
@@ -230,6 +232,10 @@ namespace
 
         std::optional<std::uint64_t> scheduleFrame(std::uint8_t const* bytes, std::size_t size, std::int64_t, std::int64_t, std::int64_t) override
         {
+            if (_played->refuseFrames)
+            {
+                return std::nullopt;
+            }
             std::lock_guard const lock{_played->mutex};
             _played->frames.push_back(size > 0 ? bytes[0] : 0);
             if (_played->keepBytes)
@@ -464,6 +470,7 @@ namespace
 
         std::unique_ptr<dl::IPlaybackSession> openPlayback() override
         {
+            ++_played->opens;
             return std::make_unique<FakePlayback>(_played);
         }
 
@@ -1159,6 +1166,33 @@ TEST_CASE("a source replaced by one with another rate or frame size is refused w
         refused = logs.of("output_format_mismatch").size();
     }
     out.stop();
+}
+
+TEST_CASE("a source with only invalid grains, and a card that takes no frames, do not switch the output on and off every second")
+{
+    Rig rig("onlyinvalid");
+    auto source = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+    source->invalidNext = 1'000'000;
+    std::this_thread::sleep_for(300ms);
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    out.start();
+    std::this_thread::sleep_for(6s);
+    CHECK(rig.played->opens == 0);
+    CHECK(rig.played->frameCount() == 0);
+    source->invalidNext = 0;
+    CHECK(waitUntil([&] { return rig.played->countSince(0, kGen1) >= 10; }, 3s));
+    CHECK(rig.played->opens == 1);
+    out.stop();
+
+    // A fault of the card: the usual back-off (0.5, 1, 2, 5 s), not once a second.
+    rig.played->refuseFrames = true;
+    rig.played->opens = 0;
+    channel::OutputChannel faulty(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    faulty.start();
+    std::this_thread::sleep_for(8s);
+    CHECK(rig.played->opens >= 2);
+    CHECK(rig.played->opens <= 5);
+    faulty.stop();
 }
 
 TEST_CASE("output channel re-opens a re-created audio flow of its sync group")
@@ -1866,15 +1900,17 @@ TEST_CASE("an idle mirror whose first grain needs 2.5 s: the output waits in ini
     audio.reset();
 }
 
-TEST_CASE("an interlaced flow plays as woven frames at the frame rate, with a frame's worth of audio per frame (tff PAL, bff NTSC)")
+TEST_CASE("an interlaced flow plays as woven frames at the frame rate, with a frame's worth of audio per frame (tff PAL, bff NTSC, also with 480 lines)")
 {
-    for (char const* name : {"PAL", "NTSC"})
+    for (int test = 0; test < 3; ++test)
     {
-        CAPTURE(name);
+        CAPTURE(test);
+        char const* const name = test == 0 ? "PAL" : "NTSC";
         Rig rig(name);
         auto const mode = *config::lookupVideoMode(name);
+        std::uint32_t const lines = test == 2 ? 480 : mode.height;
         rig.video.width = mode.width;
-        rig.video.height = mode.height;
+        rig.video.height = lines;
         rig.video.rateNumerator = mode.rateNumerator;
         rig.video.rateDenominator = mode.rateDenominator;
         rig.video.interlaced = true;
@@ -1924,7 +1960,8 @@ TEST_CASE("an interlaced flow plays as woven frames at the frame rate, with a fr
                 {
                     continue;
                 }
-                wrong += frame[r * lineBytes + c] != InterlacedSource::expected(r, c) ? 1 : 0;
+                static constexpr std::uint8_t kBlack[] = {0x00, 0x02, 0x01, 0x20, 0x40, 0x00, 0x08, 0x04}; // v210, little endian
+                wrong += frame[r * lineBytes + c] != (r < lines ? InterlacedSource::expected(r, c) : kBlack[c % 8]) ? 1 : 0;
             }
         }
         CHECK(wrong == 0);
