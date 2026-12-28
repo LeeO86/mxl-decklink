@@ -217,3 +217,30 @@ TEST_CASE("an edit in the web UI keeps the routes it does not touch")
     CHECK(kept[0].readerDomainPath.empty());
     CHECK(kept[0].audioFlows[0] == running[0].audioFlows[0]);
 }
+
+TEST_CASE("the id of another NMOS resource is no flow id for a sender: an edit is refused, a saved one is replaced at the start")
+{
+    config::Config cfg;
+    cfg.nmosSeed = "conflict";
+    config::ChannelConfig in;
+    in.direction = config::Direction::Input;
+    in.videoFlowId = *util::parseUuid("11111111-1111-4111-8111-111111111111");
+    in.audioEnable = false;
+    cfg.channels = {in};
+    CHECK(nmosroute::replaceConflictingFlowIds(cfg, 1).empty());
+    auto const ids = nmosroute::resourceIds(cfg, 1);
+    CHECK(ids.size() == 4); // node, device, source, sender
+    for (auto const& id : ids)
+    {
+        CAPTURE(id);
+        auto bad = cfg;
+        bad.channels[0].videoFlowId = *util::parseUuid(id);
+        CHECK(nmosroute::flowIdConflict(cfg, bad, 1));
+        CHECK_FALSE(nmosroute::flowIdConflict(bad, bad, 1)); // does not block other edits
+        auto again = bad;
+        CHECK(nmosroute::replaceConflictingFlowIds(bad, 1) == std::vector<std::string>{id});
+        CHECK_FALSE(ids.contains(bad.channels[0].videoFlowId.toString()));
+        CHECK(nmosroute::replaceConflictingFlowIds(again, 1).size() == 1);
+        CHECK(again.channels[0].videoFlowId == bad.channels[0].videoFlowId); // stable
+    }
+}

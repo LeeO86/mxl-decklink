@@ -275,6 +275,13 @@ namespace mxldl::config
         try
         {
             newConfig = loadConfig(mergedReader(candidate));
+            if (_editCheck)
+            {
+                if (auto const err = _editCheck(loadConfig(mergedReader(_fileLayer)), newConfig))
+                {
+                    return *err;
+                }
+            }
         }
         catch (ConfigError const& e)
         {

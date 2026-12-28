@@ -182,6 +182,8 @@ refused("receivers", video["id"], {"mxl_flow_id": None})
 refused("senders", sender["id"], {"mxl_domain_id": gone})
 other = next(s for s in get("/x-nmos/node/v1.3/senders") if s["id"] != sender["id"])
 refused("senders", sender["id"], {"mxl_flow_id": other["flow_id"]})  # another sender writes it
+for taken in (get("/x-nmos/node/v1.3/self")["id"], sender["device_id"], sender["id"], get("/x-nmos/node/v1.3/sources")[0]["id"], video["id"]):
+    refused("senders", sender["id"], {"mxl_flow_id": taken})  # other resources of the node
 PY
 say "unusable PATCHes are refused with 400"
 

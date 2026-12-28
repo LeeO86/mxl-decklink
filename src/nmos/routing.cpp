@@ -146,6 +146,72 @@ namespace mxldl::nmosroute
         return legs;
     }
 
+    std::set<std::string> resourceIds(config::Config const& cfg, std::uint32_t cardPersistentId)
+    {
+        std::set<std::string> ids{idNamed(cfg, cardPersistentId, "node"), idNamed(cfg, cardPersistentId, "device")};
+        for (auto const& leg : enumerateLegs(cfg, cardPersistentId))
+        {
+            ids.insert(leg.id);
+            if (leg.sender)
+            {
+                ids.insert(leg.sourceId);
+            }
+        }
+        return ids;
+    }
+
+    std::optional<std::string> flowIdConflict(config::Config const& before, config::Config const& after, std::uint32_t cardPersistentId)
+    {
+        auto const ids = resourceIds(after, cardPersistentId);
+        auto const old = enumerateLegs(before, cardPersistentId);
+        for (auto const& leg : enumerateLegs(after, cardPersistentId))
+        {
+            if (!leg.sender || !ids.contains(leg.initialFlowId))
+            {
+                continue;
+            }
+            // One that was there before does not block other changes; the start replaces it.
+            bool const kept = std::any_of(old.begin(), old.end(), [&](Leg const& o) { return o.id == leg.id && o.initialFlowId == leg.initialFlowId; });
+            if (!kept)
+            {
+                return "flow id " + leg.initialFlowId + " (channel " + std::to_string(leg.channelIndex) + ") is the id of another NMOS resource of this node";
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::vector<std::string> replaceConflictingFlowIds(config::Config& cfg, std::uint32_t cardPersistentId)
+    {
+        std::vector<std::string> replaced;
+        auto const ids = resourceIds(cfg, cardPersistentId);
+        for (auto const& leg : enumerateLegs(cfg, cardPersistentId))
+        {
+            if (!leg.sender || !ids.contains(leg.initialFlowId))
+            {
+                continue;
+            }
+            auto const flowId = *util::parseUuid(idNamed(cfg, cardPersistentId, "flow/" + leg.id));
+            auto& ch = *findChannel(cfg.channels, leg.channelIndex);
+            if (leg.kind == LegKind::Video)
+            {
+                ch.videoFlowId = flowId;
+            }
+            else if (leg.kind == LegKind::Anc)
+            {
+                ch.ancFlowId = flowId;
+            }
+            for (auto& af : ch.audioFlows)
+            {
+                if (leg.kind == LegKind::Audio && af.index == leg.audioIndex)
+                {
+                    af.flowId = flowId;
+                }
+            }
+            replaced.push_back(leg.initialFlowId);
+        }
+        return replaced;
+    }
+
     std::optional<std::string> applyActivation(std::vector<config::ChannelConfig>& channels, std::vector<Leg> const& legs, Activation const& activation,
         std::vector<DomainBinding> const& domains, std::string const& primaryDomainPath, bool requireDomainDirectory)
     {

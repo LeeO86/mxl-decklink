@@ -319,13 +319,17 @@ namespace mxldl::nmosnode
             return std::nullopt;
         }
 
-        /// Why a sender cannot write `flowId`: another sender of this node has it.
+        /// Why a sender cannot write the flow id: another sender or another resource of this node has it.
         std::optional<std::string> flowTaken(std::vector<config::ChannelConfig> const& cfgs, nmosroute::Activation const& activation)
         {
             auto const wanted = activation.flowId ? util::parseUuid(*activation.flowId) : std::nullopt;
             if (!wanted || !isSender(activation.legId))
             {
                 return std::nullopt;
+            }
+            if (nmosroute::resourceIds(cfg, cardId).contains(wanted->toString()))
+            {
+                return "mxl_flow_id " + wanted->toString() + " is the id of another NMOS resource of this node";
             }
             for (auto const& leg : legs)
             {
@@ -684,7 +688,10 @@ namespace mxldl::nmosnode
                     leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data");
                 // Two senders that swap their ids: the new id is still the other one's flow, and the
                 // old id is already the other one's new flow.
-                nmos::erase_resource(model->node_resources, us(flowId));
+                if (nmos::find_resource(model->node_resources, {us(flowId), nmos::types::flow}) != model->node_resources.end())
+                {
+                    nmos::erase_resource(model->node_resources, us(flowId));
+                }
                 insert(*model, model->node_resources, std::move(flow));
                 if (auto const old = nmos::find_resource(model->node_resources, {oldFlow, nmos::types::flow});
                     old != model->node_resources.end() && old->has_data() && old->data.at(U("source_id")).as_string() == us(leg.sourceId))

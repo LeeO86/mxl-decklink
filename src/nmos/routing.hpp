@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,19 @@ namespace mxldl::nmosroute
     [[nodiscard]] std::optional<std::string> applyActivation(std::vector<config::ChannelConfig>& channels, std::vector<Leg> const& legs,
         Activation const& activation, std::vector<DomainBinding> const& domains, std::string const& primaryDomainPath,
         bool requireDomainDirectory = true);
+
+    /// The ids of the node, the device, the sources, senders and receivers of
+    /// this configuration. None of them can be a flow id of a sender.
+    [[nodiscard]] std::set<std::string> resourceIds(config::Config const& cfg, std::uint32_t cardPersistentId);
+
+    /// Why an edited configuration cannot be used: it gives a sender a new flow
+    /// id that is one of resourceIds.
+    [[nodiscard]] std::optional<std::string> flowIdConflict(config::Config const& before, config::Config const& after, std::uint32_t cardPersistentId);
+
+    /// At the start: a configured sender flow id that is one of resourceIds is
+    /// replaced by a stable id made from the seed or the card. Returns the
+    /// replaced ids.
+    std::vector<std::string> replaceConflictingFlowIds(config::Config& cfg, std::uint32_t cardPersistentId);
 
     /// The channels of an edited configuration (`after`; `before` = the
     /// configuration without the edit) with the routes that run now. The

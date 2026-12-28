@@ -298,6 +298,17 @@ int main()
             }
         }
 
+        if (cfg.nmosEnable)
+        {
+            auto const cardId = card->persistentId();
+            for (auto const& id : mxldl::nmosroute::replaceConflictingFlowIds(cfg, cardId))
+            {
+                mxldl::log::error("nmos_flow_id_replaced",
+                    {{"flow_id", id}, {"details", "the configured flow id is the id of another NMOS resource of this node; a default id is used, set a new one"}});
+            }
+            store->setEditCheck([cardId](auto const& before, auto const& after) { return mxldl::nmosroute::flowIdConflict(before, after, cardId); });
+        }
+
         // §3.10 steps 5–9 run per channel inside the channel supervisors
         // (channel-level failures never end the process, §3.7).
         mxldl::ops::Registry metrics;
