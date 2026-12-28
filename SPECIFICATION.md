@@ -98,6 +98,8 @@ At runtime, frame production is driven from `IDeckLinkVideoOutputCallback::Sched
 
 **Source stalls.** A source can stop writing while its flow stays (a fabrics mirror whose remote origin restarts, a writer that hangs). A read that finds nothing from a source whose head index has not moved for two frame periods (timed across calls, so a live writer that writes a frame's worth at a time is not taken for stalled) is stalled: it leaves the sync group and is read without waiting, video repeats the last frame and the stalled audio flow's DeckLink channels play silence, for as long as the stall lasts. Samples the source wrote before it stopped are still played (the audio read position trails the video). The stall ends as soon as the source's head index moves; the next read waits as usual, and an audio block the source has not written yet is read again, not played as silence. One audio block is scheduled per audio callback, silent where nothing could be read, so the audio stays on the video's TAI grid and is in sync when the source resumes. A live audio source that is only behind the read position (head moving) skips the block as before. A stall never triggers the preroll reset: that counts only frames the card displayed late or dropped, which is output-side trouble. A stall longer than 1 s marks the channel `degraded` until it ends. Repeated frames count in `mxl_decklink_frames_repeated_total{reason}` (`source_stall`, `source_late`, `source_invalid`, `flow_reopen`, `read_error`), not in `mxl_decklink_frames_dropped_total`; each stall counts in `mxl_decklink_source_stalls_total{essence}`. One that lasts 200 ms is logged when it starts (`source_stall`, warning); every stall is logged when it ends (`source_stall_ended`, info, with `stalls`, the last one's `duration_ms` and the `frames_repeated` since the previous line; at most one line a second, except the end of a stall whose start was logged, which is logged at once).
 
+**Two directories with one domain id.** When a source moves between hosts, its domain and a mirror of it can both be mounted, and the files of the flow that is no longer written stay. An output that was routed over IS-05 and gets no signal for 1 s looks once a second for the flow in the other directories with that domain id and goes on with one whose newest grain or sample is less than 500 ms old (log `mxl_flow_found_in_other_directory`, counted in `mxl_decklink_flow_reopens_total`). With dead files only it stays where it is.
+
 **Other repeats and lost frames.** A grain the source marked invalid (no picture for it, such as a player's gap grain after a freeze) repeats the frame with reason `source_invalid` and is logged at info level (`source_invalid_grain`, `frames_repeated`; at most one line a second). A repeat for another read error is logged as `grain_read_error` (warning, `frames_repeated`, `last` reason; at most one line a second). Frames the card showed late or dropped, and frames that could not be scheduled, are logged as `output_frames_lost` (warning, `displayed_late`, `dropped_by_card`, `not_scheduled`; at most one line a second).
 
 ### 2.5 Threading Model
@@ -181,9 +183,9 @@ The grain index follows from `mxlTimestampToIndex(&grainRate, tai_ns)`; interlac
 
 ### 3.6 Behavior on Signal Loss
 
-If `bmdFrameHasNoInputSource` is set or `VideoInputFormatChanged` reports an unknown mode, the affected channel enters the **standby state**. The metrics counter `mxl_decklink_signal_lost_total` is incremented, grains are no longer written, and the channel's contribution to readiness is degraded per §7.2 (`/livez` remains healthy — the process runs but the channel is waiting for signal). After `SIGNAL_LOSS_TIMEOUT_S` seconds (default 30) without recovery, the channel additionally executes `StopStreams(); FlushStreams(); StartStreams()` (the Blackmagic-recommended idiom after a signal → no-signal → signal transition) to reset timing discontinuities in `GetStreamTime`.
+If `bmdFrameHasNoInputSource` is set or `VideoInputFormatChanged` reports an unknown mode, the affected channel enters the **standby state**. The metrics counter `mxl_decklink_signal_lost_total` is incremented, grains are no longer written, and the channel becomes `degraded` (§7.2; `/livez` and `/readyz` stay 200: the process runs and the channel is waiting for signal). After `SIGNAL_LOSS_TIMEOUT_S` seconds (default 30) without recovery, the channel additionally executes `StopStreams(); FlushStreams(); StartStreams()` (the Blackmagic-recommended idiom after a signal → no-signal → signal transition) to reset timing discontinuities in `GetStreamTime`.
 
-On the DeckLink IP 100G, `IDeckLinkStatus::GetFlag(bmdDeckLinkStatusReferenceSignalLocked, &locked)` is additionally used as a proxy for PTP lock; loss of PTP lock is a separate hard health downgrade (readiness → degraded, `mxl_ptp_locked=0`).
+On the DeckLink IP 100G, `IDeckLinkStatus::GetFlag(bmdDeckLinkStatusReferenceSignalLocked, &locked)` is additionally used as a proxy for PTP lock; loss of PTP lock is to be shown as `mxl_ptp_locked=0` (not implemented; it does not change `/readyz`).
 
 ### 3.7 Fault Isolation Between Channels
 
@@ -191,7 +193,7 @@ Errors on one channel (signal loss, DeckLink `E_FAIL` on `EnableVideoInput`, MXL
 
 ### 3.8 Format Change
 
-On an auto-detect format change, the container interrupts MXL flow continuity for the affected channel. First, the active writer is released via `mxlReleaseFlowWriter` and the flow is marked complete (grace period 5 s so readers can consume the last valid grain). Then a **new flow with a new UUID** is created — MXL v1.0 does not permit changing rate/resolution within a flow. The container communicates the new flow UUID through two channels: as a structured log event (JSON) and via the Prometheus metric `mxl_active_video_flow_id` as an info label. External NMOS/orchestration systems are responsible for rebinding downstream readers; this is deliberately outside the container scope.
+On an auto-detect format change, the container interrupts MXL flow continuity for the affected channel. First, the active writer is released via `mxlReleaseFlowWriter` and the flow is marked complete (grace period 5 s so readers can consume the last valid grain; a stop or an IS-05 activation ends it). Then a **new flow with a new UUID** is created — MXL v1.0 does not permit changing rate/resolution within a flow. The container communicates the new flow UUID through two channels: as a structured log event (JSON) and via the Prometheus metric `mxl_active_video_flow_id` as an info label. External NMOS/orchestration systems are responsible for rebinding downstream readers; this is deliberately outside the container scope.
 
 ### 3.9 Profile Management (SDI Cards)
 
@@ -205,7 +207,7 @@ For multi-card nodes and for the case that external tools (Blackmagic Desktop Vi
 
 Container startup follows a fixed sequence: (1) ENV validation, (2) MXL instance create, (3) DeckLink enumeration and card match, (4) profile activation, (5) per-channel video-mode verification, (6) per-channel MXL FlowWriter/FlowReader creation, (7) per-channel DeckLink enable video/audio, (8) `SetCallback`, (9) `StartStreams` or preroll + `StartScheduledPlayback`. Card-level failures (steps 1–4) follow retry with exponential backoff (initial 1 s, max 30 s) up to `STARTUP_MAX_RETRIES` (default 10), then exit code 75 (EX_TEMPFAIL) — restart is left to the orchestrator. Channel-level failures (steps 5–9) put only that channel into `failed`/reconnect per §3.7. Invalid configuration exits immediately with code 78 (EX_CONFIG) and a structured error log entry.
 
-Shutdown on SIGTERM or SIGINT, within `SHUTDOWN_TIMEOUT_S`: (1) stop each channel (`StopStreams` / `StopScheduledPlayback`, flush callbacks, disable video and audio, release MXL writers and readers), (2) remove this node's NMOS resources so the registry receives DELETEs, (3) stop the web server, (4) `mxlDestroyInstance`, (5) when `MXL_CLEANUP_ON_EXIT=true`, remove only this function's output domain directory, (6) release DeckLink object refs, (7) exit 143. If that grace period is exceeded, the watchdog exits 143 as well.
+Shutdown on SIGTERM or SIGINT, within `SHUTDOWN_TIMEOUT_S`: (1) stop each channel (`StopStreams` / `StopScheduledPlayback`, flush callbacks, disable video and audio, release MXL writers and readers), (2) remove this node's NMOS resources so the registry receives DELETEs, (3) stop the web server, (4) `mxlDestroyInstance`, (5) when `MXL_CLEANUP_ON_EXIT=true`, remove only this function's output domain directory (the id in `domain_def.json` is read again first; a directory with another id, or with another domain inside, stays: log `mxl_cleanup_failed`), (6) release DeckLink object refs, (7) exit 143. If that grace period is exceeded, the watchdog exits 143 as well.
 
 ---
 ## 4. Configuration Schema (Environment Variables)
@@ -229,7 +231,7 @@ Multi-channel operation uses **indexed prefixes `CHx_…`** (x = 0..15), one pre
 | `MXL_HUGEPAGE_PATH` | Filesystem path | — | no | Optional HugePages mount used as backing for grain buffers (UHD scale-out; see §6.4). |
 | `MXL_CPU_PIN_LIST` | CPU list | — | no | Comma-separated CPU list for pinning; overrides Kubernetes CPU-manager assignment. Use outside Kubernetes only. |
 | `MXL_REALTIME_PRIORITY` | Integer 1–99 | `50` | no | `SCHED_FIFO` priority for streaming threads. Requires `RT_SCHED=true`. |
-| `RT_SCHED` | bool | `false` | no | Enables `SCHED_FIFO` for streaming threads (requires `CAP_SYS_NICE`). |
+| `RT_SCHED` | bool | `false` | no | Enables `SCHED_FIFO` for the channel threads (needs an rtprio limit, §5.3). |
 | `MXL_PTP_INTERFACE` | Interface name | — | no | Network interface for PTP status correlation (IP cards); informational for health/metrics. |
 | `WEB_ENABLE` | bool | `true` | no | Enables the embedded web interface and its mutating REST API (§7.5). Health endpoints and `/metrics` are always served. |
 | `WEB_PORT` | Port | `8080` | no | Consolidated HTTP port for the web UI, `/api/…`, `/livez` `/readyz` `/statusz`, and `/metrics` (§7.1). |
@@ -286,7 +288,7 @@ Multi-channel operation uses **indexed prefixes `CHx_…`** (x = 0..15), one pre
 | `CHx_MXL_SOURCE_ID` | UUID | — | no | `source_id` in the flow descriptor. |
 | `CHx_GRAIN_COUNT` | Integer | `12` (HD) / `8` (UHD) | no | Ring-buffer depth in grains for the video flow. |
 | `CHx_AUDIO_BUFFER_MS` | Integer | `200` | no | Audio ring-buffer length in ms → `bufferLength = 48 × value`. |
-| `CHx_COMMIT_BATCH_HINT` | Integer | `1` (video) / `256` (audio) | no | `maxCommitBatchSizeHint` in the flow options. Higher = fewer futex wakes, more latency. |
+| `CHx_COMMIT_BATCH_HINT` | Integer | `1` (video) / `256` (audio) | no | `maxCommitBatchSizeHint` in the flow options. Higher = fewer futex wakes, more latency. Audio flows announce at least one frame's worth of samples, the size of a DeckLink packet and so of a commit. |
 | `CHx_OUTPUT_PREROLL_GRAINS` | Integer | `3` | no | Output channels only: grains buffered before `StartScheduledPlayback`. During playback the card holds this many frames less one, which bounds how long a read may wait (§2.4). |
 | `CHx_READER_TIMEOUT_MS` | Integer | `50` | no | Output channels: longest wait for a grain or audio block in a DeckLink callback; never longer than the read deadline of §2.4. |
 | `CHx_SDI_LEVEL` | enum `A`/`B`/`driver` | `A` | no | Output channels: 3G-SDI SMPTE level set before the output starts (§7.1 SDI output signalling). `A` also selects the single link output for HD modes; `driver` leaves the card's setting. |
@@ -339,7 +341,7 @@ The application binary lives at `/usr/local/bin/mxl-decklink`. The container ent
 
 ### 5.3 Security Context
 
-The container runs **non-privileged**. Standard capture/playback needs only the device mount, plus optionally `CAP_SYS_NICE` and `CAP_IPC_LOCK` for RT scheduling and `mlock`. `--ipc=host` is not required — MXL uses no SysV IPC, only `mmap()` on a shared filesystem path. A read-only rootfs is possible with a tmpfs for `/tmp` and `/var/log`. Seccomp default profile; AppArmor/SELinux labels are host-specific.
+The container runs **non-privileged**. It needs no capability: drop all of them and set `no-new-privileges`. `CAP_SYS_NICE` and `CAP_IPC_LOCK` have no effect: the process is not root and the binary has no file capability, so an added capability stays out of its effective set, and nothing is locked with `mlock`. `RT_SCHED=true` works only with an rtprio limit (Docker: `--ulimit rtprio=<n>`); without one the channel threads keep normal scheduling (log `rt_priority_failed`, `mxl_decklink_realtime_active` 0). `--ipc=host` is not required — MXL uses no SysV IPC, only `mmap()` on a shared filesystem path. A read-only rootfs is possible with a tmpfs for `/tmp` and `/var/log`. Seccomp default profile; AppArmor/SELinux labels are host-specific.
 
 **MXL domain ownership (field note).** MXL flows are plain files in the shared tmpfs; every cooperating media-function container must be able to read **and write** them (the reader side updates access metadata and takes shared locks). All containers sharing a domain must therefore agree on the file ownership — in practice: run every MXL container with the **same uid/gid (or a common group) as the owner of the domain directory**. The stock image user is `uid=1000`/`gid=1000`, which matches the platform and the `mxl-hands-on` domain owner. The `video` group is added only for DeckLink device nodes.
 
@@ -383,7 +385,7 @@ tmpfs math is based on **v210 frame size**: 1080p60 v210 = 5.27 MiB per frame (r
 
 ### 6.4 Guaranteed QoS and Realtime
 
-For live broadcast workloads the pod MUST achieve **Guaranteed QoS**: `requests == limits`, integer CPU values, memory set. Kubelet with `cpuManagerPolicy: static` and `topologyManagerPolicy: single-numa-node` for NUMA alignment between CPU, memory, and the PCIe device. Host kernel cmdline `isolcpus=… nohz_full=… rcu_nocbs=…` on selected cores; kubelet reserves the rest via `reservedSystemCPUs`. RT scheduling in the container is enabled through `securityContext.capabilities.add: ["SYS_NICE", "IPC_LOCK"]` plus `RT_SCHED=true`.
+For live broadcast workloads the pod MUST achieve **Guaranteed QoS**: `requests == limits`, integer CPU values, memory set. Kubelet with `cpuManagerPolicy: static` and `topologyManagerPolicy: single-numa-node` for NUMA alignment between CPU, memory, and the PCIe device. Host kernel cmdline `isolcpus=… nohz_full=… rcu_nocbs=…` on selected cores; kubelet reserves the rest via `reservedSystemCPUs`. For RT scheduling see §5.3.
 
 HugePages are **not required for HD-scale MXL operation** (MXL uses tmpfs mmap, no DPDK-style buffers). For 8× UHD full-duplex, a `emptyDir { medium: HugePages-1Gi }` mount plus `MXL_HUGEPAGE_PATH` is mandated by the sizing table to keep TLB pressure bounded.
 
@@ -402,7 +404,7 @@ For redundant paths, create one Deployment per physical path (not `replicas: 2`)
 The container exposes a **single consolidated HTTP port** `WEB_PORT` (default 8080). On that port:
 
 - **`/livez`** returns **200 OK** as long as the process is alive and the housekeeping thread has been active within the last 5 seconds. On deadlock or total failure it times out → Kubernetes kills the pod.
-- **`/readyz`** returns **200 OK** exactly when at least `MXL_HEALTH_MIN_HEALTHY_CHANNELS` channels are in state `healthy`. Below the threshold it returns **503 Service Unavailable** with a JSON body listing per-channel state. Default threshold is 1; for critical broadcast setups set it to the total configured channel count — "ready" then strictly means "all channels up".
+- **`/readyz`** returns **200 OK** when the function can be used: at least `MXL_HEALTH_MIN_HEALTHY_CHANNELS` channels (default 1) are set up and, with an NMOS registry configured, the node has been registered at least once since the start. An input is set up once its MXL flows were created; an output always is (it writes no flow). `/readyz` does **not** wait for an SDI signal, a source flow or a connection, and a registry that is lost later does not change the code. Otherwise it returns **503 Service Unavailable**. The reply is always JSON: `ready`, `reason` (with 503), `nmos_registered` (now; only with a registry), `timing_trusted`, `ready_channels`, `required`, and per channel `index`, `label`, `state`. For signal alarms use `mxl_decklink_channel_state` and `mxl_decklink_signal_lock`.
 - **`/statusz`** always returns **200 OK** with a full JSON report: per channel its state, last frame timestamp, signal lock, frame drops (`frames_dropped`) and, for outputs, repeated frames (`frames_repeated`, §2.4), the read offset in effect (`read_offset_grains`, §2.4) and the card's SDI output signalling read at bring-up (`sdi_output`, see below), reconnect counter, MXL grain commit count, and an `audio` summary (enable, DeckLink width, per-AF map/UUID, output buffered audio sample frames when available).
 - **`/metrics`** serves Prometheus text format.
 - When `WEB_ENABLE=true` (default): the embedded web UI (`/`) and the `/api/…` REST API (§7.5). When `WEB_ENABLE=false`, UI and mutating API are absent; health and metrics remain.
@@ -415,15 +417,15 @@ Recommended probes: `livenessProbe` initialDelay 30 s, period 10 s, failureThres
 
 ### 7.2 Channel State Model
 
-Each channel is in one of: `init` (0), `healthy` (1), `degraded` (2, e.g. signal loss/standby, PTP unlock, reconnect in progress), `failed` (3, unrecoverable for this channel; reconnect loop continues). Channel states feed `/readyz` per the threshold rule and are exported as the gauge `mxl_decklink_channel_state`.
+Each channel is in one of: `init` (0), `healthy` (1), `degraded` (2, e.g. signal loss/standby, PTP unlock, reconnect in progress), `failed` (3, unrecoverable for this channel; reconnect loop continues). Channel states are listed in the `/readyz` body, do not change its code (§7.1), and are exported as the gauge `mxl_decklink_channel_state`.
 
 ### 7.3 Metrics
 
 All channel-scoped Prometheus metrics carry the labels `card_id`, `channel_index`, `channel_label`, `direction`, `subdevice_index` (plus `flow_id` where applicable). Core set:
 
 - Counters: `mxl_decklink_frames_total`, `mxl_decklink_frames_dropped_total` (inputs: frames lost; outputs: frames the card dropped or that could not be scheduled, output-side trouble only), `mxl_decklink_frames_late_total` (outputs: frames the card displayed late), `mxl_decklink_frames_repeated_total` (outputs, label `reason`: `source_stall` the source stopped writing, `source_late` its grain came after the read deadline and the read position slipped one frame, `flow_reopen` the flow is being re-opened, `read_error` an invalid grain or another read error; §2.4), `mxl_decklink_source_stalls_total` (outputs, label `essence` `video`/`audio`: a reader's source stopped writing, §2.4), `mxl_decklink_signal_lost_total`, `mxl_decklink_format_changes_total`, `mxl_decklink_reconnect_total`, `mxl_decklink_flow_reopens_total` (output: flows re-created by their writer whose reader was re-opened, §2.4), `mxl_grains_committed_total`, `mxl_grains_written_bytes_total` (inputs: per MXL grain, so two per frame for an interlaced mode, one per frame for a progressive mode; `mxl_decklink_frames_total` counts frames in both cases)
-- Gauges: `mxl_decklink_channel_state`, `mxl_decklink_signal_lock` (0/1), `mxl_ptp_locked` (IP cards), `mxl_ringbuffer_headindex`, `mxl_ringbuffer_reader_lag_grains`, `mxl_buffered_video_frames`, `mxl_buffered_audio_samples`, `mxl_flow_writer_active`, `mxl_active_video_flow_id` (info label); `mxl_decklink_read_offset_grains` (outputs: `CHx_READ_OFFSET_GRAINS` in effect after the cap, §2.4)
-- Histograms: `mxl_flow_grain_commit_latency_seconds` (buckets 100 µs … 100 ms), `mxl_callback_duration_seconds`
+- Gauges: `mxl_decklink_channel_state`, `mxl_decklink_signal_lock` (0/1), `mxl_decklink_ringbuffer_head_index`, `mxl_decklink_reader_lag_grains`, `mxl_decklink_buffered_video_frames`, `mxl_decklink_buffered_audio_samples`, `mxl_decklink_flow_writer_active`, `mxl_decklink_active_video_flow_id` (info label); `mxl_decklink_read_offset_grains` (outputs: `CHx_READ_OFFSET_GRAINS` in effect after the cap, §2.4); `mxl_decklink_realtime_active` (0/1: the channel thread runs with real-time scheduling, `RT_SCHED`). Without channel labels: `mxl_decklink_nmos_registered` (0/1, with a registry configured), `mxl_decklink_timing_trusted` (0/1: `CLOCK_TAI` − `CLOCK_REALTIME` is 37 s; otherwise the start logs `timing_untrusted`) and `mxl_decklink_info` (always 1, labels `version`, `mxl_version`, `backend`)
+- Histograms: `mxl_decklink_grain_commit_latency_seconds` (buckets 100 µs … 100 ms), `mxl_decklink_callback_duration_seconds`
 
 ### 7.4 Logging
 
@@ -449,7 +451,7 @@ Every setting displays its **provenance** (default / file / environment). Settin
 
 #### 7.5.3 Apply semantics (dynamic reconfiguration)
 
-- **Per-channel changes** (add/edit/remove a channel, including flow assignment) apply **at runtime**: only the affected channel is stopped and restarted with the new configuration (a brief interruption of that channel; all other channels are untouched — the §3.7 isolation domain is reused). A change keeps the routes that run now (flow id, `master_enable`, domain of an IS-05 activation), except for a leg whose flow id or active flag it sets. This supersedes the "partial live reload" roadmap item of v1.1.
+- **Per-channel changes** (add/edit/remove a channel, including flow assignment) apply **at runtime**: only the affected channel is stopped and restarted with the new configuration (a brief interruption of that channel; all other channels are untouched — the §3.7 isolation domain is reused). A change keeps the routes that run now (flow id, `master_enable`, domain of an IS-05 activation), except for a leg whose flow id or active flag it sets. IS-04 and IS-05 follow a changed flow id, active flag, label or group hint at once; added or removed channels and another video mode appear there after a restart. This supersedes the "partial live reload" roadmap item of v1.1.
 - **Global changes** are persisted to the config file but flagged `restart_required`; the Dashboard shows a persistent banner until the process is restarted.
 - Every applied change is written to the config file (§4.5) before it is acted upon, so a crash directly after apply cannot lose the configuration.
 
@@ -490,6 +492,8 @@ At the next start, before the channels start, the node applies the saved activat
 - A saved activation that the activation checks reject (for example no flow id with `master_enable` true, or a domain neither found nor saved) comes up with `master_enable` false and its flow id kept: log `restored_activation_disabled` with the reason. One for a sender or receiver that the current configuration no longer has is skipped (`restored_activation_skipped`).
 - Senders restore `master_enable` only. Their flow ids are this function's own (configuration, or the input's runtime flow).
 - A missing file is a first start. An empty or invalid file is renamed to `connections.json.bad` and logged (`route_state_invalid` with `moved_to`): nothing is restored, and the next activation writes a new file instead of overwriting the broken one with a single route.
+
+**Checks of a PATCH.** An activation that could not be applied is refused with 400 and the reason (log `nmos_patch_refused`), and `/active` stays as it is: a domain id that is not found below `MXL_DOMAIN_SCAN_PATH` at that moment, `master_enable` true without a flow id, or a sender with a domain other than its own. A flow that is not there yet is accepted and read when it appears. When an origin and its mirror are mounted with the same domain id, the directory with the newest data of the flow is read (and looked for again without a signal, §2.4). A sender that is switched off and on after a format change (§3.8) keeps its configured flow id; IS-04 and `/active` show the id that is written.
 
 With `NMOS_RESUME_CONNECTIONS=false` nothing is saved or restored; receivers start from the configuration (unassigned outputs parked until a controller activates them).
 

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <filesystem>
 
+#include "mxlbridge/domainscan.hpp"
 #include "util/uuid.hpp"
 
 namespace mxldl::nmosroute
@@ -47,18 +48,32 @@ namespace mxldl::nmosroute
             }
             return nullptr;
         }
+    }
 
-        DomainBinding const* findDomain(std::vector<DomainBinding> const& domains, std::string const& id)
+    DomainBinding const* findDomain(std::vector<DomainBinding> const& domains, std::string const& id, std::optional<std::string> const& flowId,
+        std::string const& inUse)
+    {
+        DomainBinding const* best = nullptr;
+        std::optional<std::uint64_t> bestHead;
+        for (auto const& d : domains)
         {
-            for (auto const& d : domains)
+            if (d.id != id)
             {
-                if (d.id == id)
-                {
-                    return &d;
-                }
+                continue;
             }
-            return nullptr;
+            if (d.path == inUse && (!flowId || mxlbridge::flowIsLive(d.path, *flowId)))
+            {
+                return &d;
+            }
+            // An empty optional is less than any head.
+            auto const head = flowId ? mxlbridge::flowHead(d.path, *flowId) : std::nullopt;
+            if (best == nullptr || head > bestHead)
+            {
+                best = &d;
+                bestHead = head;
+            }
         }
+        return best;
     }
 
     std::string stableId(std::uint32_t cardPersistentId, std::string const& name)
@@ -131,6 +146,72 @@ namespace mxldl::nmosroute
         return legs;
     }
 
+    std::set<std::string> resourceIds(config::Config const& cfg, std::uint32_t cardPersistentId)
+    {
+        std::set<std::string> ids{idNamed(cfg, cardPersistentId, "node"), idNamed(cfg, cardPersistentId, "device")};
+        for (auto const& leg : enumerateLegs(cfg, cardPersistentId))
+        {
+            ids.insert(leg.id);
+            if (leg.sender)
+            {
+                ids.insert(leg.sourceId);
+            }
+        }
+        return ids;
+    }
+
+    std::optional<std::string> flowIdConflict(config::Config const& before, config::Config const& after, std::uint32_t cardPersistentId)
+    {
+        auto const ids = resourceIds(after, cardPersistentId);
+        auto const old = enumerateLegs(before, cardPersistentId);
+        for (auto const& leg : enumerateLegs(after, cardPersistentId))
+        {
+            if (!leg.sender || !ids.contains(leg.initialFlowId))
+            {
+                continue;
+            }
+            // One that was there before does not block other changes; the start replaces it.
+            bool const kept = std::any_of(old.begin(), old.end(), [&](Leg const& o) { return o.id == leg.id && o.initialFlowId == leg.initialFlowId; });
+            if (!kept)
+            {
+                return "flow id " + leg.initialFlowId + " (channel " + std::to_string(leg.channelIndex) + ") is the id of another NMOS resource of this node";
+            }
+        }
+        return std::nullopt;
+    }
+
+    std::vector<std::string> replaceConflictingFlowIds(config::Config& cfg, std::uint32_t cardPersistentId)
+    {
+        std::vector<std::string> replaced;
+        auto const ids = resourceIds(cfg, cardPersistentId);
+        for (auto const& leg : enumerateLegs(cfg, cardPersistentId))
+        {
+            if (!leg.sender || !ids.contains(leg.initialFlowId))
+            {
+                continue;
+            }
+            auto const flowId = *util::parseUuid(idNamed(cfg, cardPersistentId, "flow/" + leg.id));
+            auto& ch = *findChannel(cfg.channels, leg.channelIndex);
+            if (leg.kind == LegKind::Video)
+            {
+                ch.videoFlowId = flowId;
+            }
+            else if (leg.kind == LegKind::Anc)
+            {
+                ch.ancFlowId = flowId;
+            }
+            for (auto& af : ch.audioFlows)
+            {
+                if (leg.kind == LegKind::Audio && af.index == leg.audioIndex)
+                {
+                    af.flowId = flowId;
+                }
+            }
+            replaced.push_back(leg.initialFlowId);
+        }
+        return replaced;
+    }
+
     std::optional<std::string> applyActivation(std::vector<config::ChannelConfig>& channels, std::vector<Leg> const& legs, Activation const& activation,
         std::vector<DomainBinding> const& domains, std::string const& primaryDomainPath, bool requireDomainDirectory)
     {
@@ -154,7 +235,24 @@ namespace mxldl::nmosroute
             return "channel " + std::to_string(leg->channelIndex) + " is no longer configured";
         }
 
-        auto const* domain = findDomain(domains, activation.domainId);
+        // A sender writes the own domain, whatever other directory has its id; a receiver stays
+        // with the directory it reads while that one is live.
+        std::string inUse = leg->sender ? primaryDomainPath : channel->readerDomainPath;
+        if (leg->kind == LegKind::Audio && !leg->sender)
+        {
+            for (auto const& af : channel->audioFlows)
+            {
+                if (af.index == leg->audioIndex)
+                {
+                    inUse = af.readerDomainPath;
+                }
+            }
+        }
+        if (inUse.empty())
+        {
+            inUse = primaryDomainPath;
+        }
+        auto const* domain = findDomain(domains, activation.domainId, leg->sender ? std::nullopt : activation.flowId, inUse);
         if (activation.masterEnable && domain == nullptr)
         {
             return "mxl_domain_id " + activation.domainId + " is not a domain mounted in this process";
@@ -232,6 +330,7 @@ namespace mxldl::nmosroute
             if (leg->kind == LegKind::Video)
             {
                 updated.readerDomainPath = path;
+                updated.readerDomainId = activation.domainId;
             }
             else
             {
@@ -240,6 +339,7 @@ namespace mxldl::nmosroute
                     if (af.index == leg->audioIndex)
                     {
                         af.readerDomainPath = path;
+                        af.readerDomainId = activation.domainId;
                     }
                 }
             }
@@ -273,6 +373,7 @@ namespace mxldl::nmosroute
                 ch.videoFlowId = now->videoFlowId;
                 ch.videoMxlActive = now->videoMxlActive;
                 ch.readerDomainPath = now->readerDomainPath;
+                ch.readerDomainId = now->readerDomainId;
             }
             if (ch.ancFlowId == old->ancFlowId && ch.ancMxlActive == old->ancMxlActive)
             {
@@ -288,6 +389,7 @@ namespace mxldl::nmosroute
                     af.flowId = nowAf->flowId;
                     af.mxlActive = nowAf->mxlActive;
                     af.readerDomainPath = nowAf->readerDomainPath;
+                    af.readerDomainId = nowAf->readerDomainId;
                 }
             }
         }

@@ -248,6 +248,7 @@ namespace mxldl::channel
             if (status != nullptr)
             {
                 v.state = status->state.load();
+                v.flowsReady = status->flowsReady.load();
                 v.signalLocked = status->signalLocked.load();
                 v.lastFrameTaiNs = status->lastFrameTaiNs.load();
                 v.framesTotal = status->framesTotal.load();
@@ -267,12 +268,12 @@ namespace mxldl::channel
         return out;
     }
 
-    int ChannelManager::healthyCount() const
+    int ChannelManager::readyCount() const
     {
         int n = 0;
         for (auto const& v : channels())
         {
-            if (v.state == State::Healthy)
+            if (v.flowsReady)
             {
                 ++n;
             }

@@ -42,7 +42,7 @@ namespace mxldl::config
                 {"MXL_CPU_PIN_LIST", SettingKind::Global, "cpulist", {}, "",
                     "CPU list for streaming-thread pinning (outside Kubernetes only).", true},
                 {"MXL_REALTIME_PRIORITY", SettingKind::Global, "int", {}, "50", "SCHED_FIFO priority (1-99); requires RT_SCHED.", true},
-                {"RT_SCHED", SettingKind::Global, "bool", {}, "false", "Enable SCHED_FIFO for streaming threads (needs CAP_SYS_NICE).", true},
+                {"RT_SCHED", SettingKind::Global, "bool", {}, "false", "Enable SCHED_FIFO for the channel threads (needs an rtprio limit).", true},
                 {"MXL_PTP_INTERFACE", SettingKind::Global, "string", {}, "", "PTP status correlation interface (informational).", true},
                 {"WEB_ENABLE", SettingKind::Global, "bool", {}, "true",
                     "Enable the web interface and the mutating REST API (§7.5). Health endpoints and /metrics are always served.", true},

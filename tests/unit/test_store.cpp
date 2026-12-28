@@ -4,6 +4,8 @@
 #include <fstream>
 #include <map>
 
+#include <csignal>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <doctest/doctest.h>
@@ -97,6 +99,29 @@ TEST_CASE("missing config file is not an error; store persists on update (§4.5)
     CHECK(store2.sourceOf("CH1_DIRECTION") == SettingSource::File);
     CHECK(store2.sourceOf("CH0_DIRECTION") == SettingSource::Env);
     CHECK(store2.sourceOf("LOG_LEVEL") == SettingSource::Default);
+}
+
+TEST_CASE("a write that fails half way (full disk) keeps the good config file")
+{
+    TempDir tmp;
+    auto const file = (tmp.path / "cfg.json").string();
+    ConfigStore store(envOf(baseEnv(file)));
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH0_LABEL", "good"}})));
+
+    // A file size limit fails the write after a few bytes, as a full disk does.
+    rlimit old{};
+    ::getrlimit(RLIMIT_FSIZE, &old);
+    auto const handler = ::signal(SIGXFSZ, SIG_IGN);
+    rlimit const tiny{8, old.rlim_max};
+    ::setrlimit(RLIMIT_FSIZE, &tiny);
+    auto const result = store.update({{"CH0_LABEL", "lost"}});
+    ::setrlimit(RLIMIT_FSIZE, &old);
+    ::signal(SIGXFSZ, handler);
+
+    CHECK(std::holds_alternative<std::string>(result));
+    CHECK(store.effectiveValue("CH0_LABEL") == "good");
+    CHECK(ConfigStore(envOf(baseEnv(file))).effectiveValue("CH0_LABEL") == "good");
+    CHECK_FALSE(std::filesystem::exists(file + ".tmp"));
 }
 
 TEST_CASE("env overrides file and is immutable through the store (§7.5.2)")

@@ -228,6 +228,7 @@ namespace mxldl::nmosnode
         nmos::node_model* model = nullptr;
         std::atomic<bool> accept{true};
         std::atomic<bool> isRegistered{false};
+        std::atomic<bool> wasRegistered{false};
         std::function<void()> persist;
 
         std::mutex readyMu;
@@ -298,6 +299,49 @@ namespace mxldl::nmosnode
             }
         }
 
+        bool isSender(std::string const& legId) const
+        {
+            return std::any_of(legs.begin(), legs.end(), [&](nmosroute::Leg const& leg) { return leg.id == legId && leg.sender; });
+        }
+
+        /// The flow id a leg has in the channel configuration.
+        std::optional<std::string> configuredFlow(std::vector<config::ChannelConfig> const& cfgs, std::string const& legId) const
+        {
+            auto current = cfg;
+            current.channels = cfgs;
+            for (auto const& leg : nmosroute::enumerateLegs(current, cardId))
+            {
+                if (leg.id == legId)
+                {
+                    return leg.initialFlowId;
+                }
+            }
+            return std::nullopt;
+        }
+
+        /// Why a sender cannot write the flow id: another sender or another resource of this node has it.
+        std::optional<std::string> flowTaken(std::vector<config::ChannelConfig> const& cfgs, nmosroute::Activation const& activation)
+        {
+            auto const wanted = activation.flowId ? util::parseUuid(*activation.flowId) : std::nullopt;
+            if (!wanted || !isSender(activation.legId))
+            {
+                return std::nullopt;
+            }
+            if (nmosroute::resourceIds(cfg, cardId).contains(wanted->toString()))
+            {
+                return "mxl_flow_id " + wanted->toString() + " is the id of another NMOS resource of this node";
+            }
+            for (auto const& leg : legs)
+            {
+                if (leg.sender && leg.id != activation.legId &&
+                    (currentFlow(leg.id) == wanted->toString() || configuredFlow(cfgs, leg.id) == wanted->toString()))
+                {
+                    return "mxl_flow_id " + wanted->toString() + " is used by sender " + leg.id;
+                }
+            }
+            return std::nullopt;
+        }
+
         // MXL domains below the scan path, the own output domain always among them.
         void refreshDomains()
         {
@@ -310,7 +354,7 @@ namespace mxldl::nmosnode
                     continue;
                 }
                 found.push_back(nmosroute::DomainBinding{*d.id, d.path});
-                if (d.path == primaryDomainPath || *d.id == primaryDomainId)
+                if (d.path == primaryDomainPath)
                 {
                     sawPrimary = true;
                 }
@@ -592,6 +636,199 @@ namespace mxldl::nmosnode
             model.notify();
         }
 
+        /// IS-04 and IS-05 /active of a sender show its new flow (model write
+        /// lock held).
+        void replaceFlow(nmosroute::Leg const& leg, std::string const& flowId, config::VideoMode const& mode)
+        {
+            rememberFlow(leg.id, flowId);
+            auto const* ch = channelFor(leg.channelIndex);
+            if (ch == nullptr)
+            {
+                return;
+            }
+            auto const version = web::json::value::string(nmos::make_version());
+            nmos::id oldFlow;
+            if (auto const sender = nmos::find_resource(model->node_resources, {us(leg.id), nmos::types::sender});
+                sender != model->node_resources.end() && sender->data.has_field(U("flow_id")) && sender->data.at(U("flow_id")).is_string())
+            {
+                oldFlow = sender->data.at(U("flow_id")).as_string();
+            }
+            if (oldFlow != us(flowId))
+            {
+                nmos::resource flow;
+                if (leg.kind == nmosroute::LegKind::Video)
+                {
+                    flow = nmos::make_coded_video_flow(us(flowId), us(leg.sourceId), us(deviceId), rateOf(mode), mode.width, mode.height, interlaceOf(mode),
+                        nmos::colorspaces::BT709, nmos::transfer_characteristics::SDR, sdp::samplings::YCbCr_4_2_2, 10, videoMedia(*ch), model->settings);
+                    setLabel(flow, ch->label + " Video", "mxl-decklink flow");
+                }
+                else if (leg.kind == nmosroute::LegKind::Audio)
+                {
+                    int count = 2;
+                    for (auto const& af : ch->audioFlows)
+                    {
+                        if (af.index == leg.audioIndex)
+                        {
+                            count = af.channelCount;
+                        }
+                    }
+                    flow = nmos::make_raw_audio_flow(us(flowId), us(leg.sourceId), us(deviceId), nmos::rational{48000, 1}, nmos::media_types::audio_float32, 32,
+                        model->settings);
+                    flow.data[U("channel_count")] = count;
+                    setLabel(flow, ch->label + " Audio", "mxl-decklink flow");
+                }
+                else
+                {
+                    flow = nmos::make_sdianc_data_flow(us(flowId), us(leg.sourceId), us(deviceId), model->settings);
+                    flow.data[U("grain_rate")] = nmos::make_rational(ancRateOf(mode));
+                    flow.data[U("media_type")] = web::json::value::string(nmos::media_types::video_smpte291.name);
+                    setLabel(flow, ch->label + " Data", "mxl-decklink flow");
+                }
+                tagGroup(flow, ch->groupHint.empty() ? ch->label : ch->groupHint,
+                    leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data");
+                // Two senders that swap their ids: the new id is still the other one's flow, and the
+                // old id is already the other one's new flow.
+                if (nmos::find_resource(model->node_resources, {us(flowId), nmos::types::flow}) != model->node_resources.end())
+                {
+                    nmos::erase_resource(model->node_resources, us(flowId));
+                }
+                insert(*model, model->node_resources, std::move(flow));
+                if (auto const old = nmos::find_resource(model->node_resources, {oldFlow, nmos::types::flow});
+                    old != model->node_resources.end() && old->has_data() && old->data.at(U("source_id")).as_string() == us(leg.sourceId))
+                {
+                    nmos::erase_resource(model->node_resources, oldFlow);
+                }
+            }
+            nmos::modify_resource(model->node_resources, us(leg.sourceId), [&](nmos::resource& resource) {
+                resource.data[U("grain_rate")] = nmos::make_rational(leg.kind == nmosroute::LegKind::Anc ? ancRateOf(mode) : rateOf(mode));
+                resource.data[U("version")] = version;
+            });
+            nmos::modify_resource(model->node_resources, us(leg.id), [&](nmos::resource& resource) {
+                if (resource.data.has_field(U("flow_id")))
+                {
+                    resource.data[U("flow_id")] = web::json::value::string(us(flowId));
+                }
+                resource.data[U("version")] = version;
+            });
+            nmos::modify_resource(model->connection_resources, us(leg.id), [&](nmos::resource& resource) {
+                resource.data[U("active")][U("transport_params")][0][U("mxl_flow_id")] = web::json::value::string(us(flowId));
+                resource.data[U("version")] = version;
+            });
+        }
+
+        /// An activation restarted an input channel: it writes its configured
+        /// flow ids again (until the next format change).
+        void senderFlowsRestarted(std::vector<config::ChannelConfig> const& cfgs, int channelIndex)
+        {
+            std::lock_guard const guard{modelMu};
+            if (model == nullptr)
+            {
+                return;
+            }
+            auto lock = model->write_lock();
+            for (auto const& leg : legs)
+            {
+                auto const flowId = leg.sender && leg.channelIndex == channelIndex ? configuredFlow(cfgs, leg.id) : std::nullopt;
+                if (!flowId || *flowId == currentFlow(leg.id))
+                {
+                    continue;
+                }
+                for (auto const& ch : cfgs)
+                {
+                    if (ch.index == channelIndex)
+                    {
+                        replaceFlow(leg, *flowId, nominalMode(ch));
+                    }
+                }
+            }
+            model->notify();
+        }
+
+        /// A change that did not come over IS-05 (the web UI): labels, flow
+        /// ids and active flags in IS-04 and IS-05 follow, and the route is
+        /// saved. Added or removed channels and other formats need a restart.
+        void onChannelsChanged(std::vector<config::ChannelConfig> const& cfgs)
+        {
+            using web::json::value;
+            if (!accept.load() || std::this_thread::get_id() == jobsThread.get_id())
+            {
+                return;
+            }
+            auto const known = knownDomains();
+            std::lock_guard const guard{modelMu};
+            auto edited = cfg;
+            edited.channels = cfgs;
+            if (model == nullptr)
+            {
+                return;
+            }
+            auto lock = model->write_lock();
+            auto const version = value::string(nmos::make_version());
+            for (auto const& leg : nmosroute::enumerateLegs(edited, cardId))
+            {
+                auto const connection = nmos::find_resource(model->connection_resources, us(leg.id));
+                auto const ch = std::find_if(cfgs.begin(), cfgs.end(), [&](auto const& c) { return c.index == leg.channelIndex; });
+                auto const* old = channelFor(leg.channelIndex);
+                if (connection == model->connection_resources.end() || old == nullptr || *old == *ch)
+                {
+                    continue; // added since the start, or not changed
+                }
+                auto const flow = util::parseUuid(leg.initialFlowId);
+                bool const haveFlow = flow && !flow->isNil();
+                bool const on = haveFlow && legActive(leg, *ch);
+                auto const before = readActivation(*connection, connection->data.at(U("active")));
+                // An input that restarts writes its configured flow ids again.
+                bool const newFlow = haveFlow && leg.initialFlowId != (leg.sender ? currentFlow(leg.id) : configuredFlow(cfg.channels, leg.id));
+                if (newFlow && leg.sender)
+                {
+                    replaceFlow(leg, leg.initialFlowId, nominalMode(*ch));
+                }
+                if (newFlow || on != before.masterEnable)
+                {
+                    nmosroute::Activation activation{leg.id, on, before.domainId, before.flowId};
+                    if (newFlow)
+                    {
+                        activation.domainId = primaryDomainId;
+                        activation.flowId = leg.initialFlowId;
+                    }
+                    nmos::modify_resource(model->connection_resources, us(leg.id), [&](nmos::resource& resource) {
+                        for (auto const* endpoint : {U("active"), U("staged")})
+                        {
+                            auto& data = resource.data[endpoint];
+                            data[U("master_enable")] = value::boolean(on);
+                            data[leg.sender ? U("receiver_id") : U("sender_id")] = value::null();
+                            data[U("transport_params")][0][U("mxl_domain_id")] = value::string(us(activation.domainId));
+                            data[U("transport_params")][0][U("mxl_flow_id")] = activation.flowId ? value::string(us(*activation.flowId)) : value::null();
+                        }
+                        resource.data[U("version")] = version;
+                    });
+                    nmos::modify_resource(model->node_resources, us(leg.id), [&](nmos::resource& resource) {
+                        resource.data[U("subscription")][U("active")] = value::boolean(on);
+                        resource.data[U("subscription")][leg.sender ? U("receiver_id") : U("sender_id")] = value::null();
+                        resource.data[U("version")] = version;
+                    });
+                    saveActivation(Job{activation, std::nullopt}, known);
+                }
+
+                if (old->label == ch->label && old->groupHint == ch->groupHint)
+                {
+                    continue;
+                }
+                std::string const role = leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data";
+                for (auto const& id : {leg.id, leg.sourceId, leg.sender ? currentFlow(leg.id) : std::string()})
+                {
+                    nmos::modify_resource(model->node_resources, us(id), [&](nmos::resource& resource) {
+                        resource.data[U("label")] = value::string(us(ch->label + " " + role));
+                        resource.data[U("tags")][U("urn:x-nmos:tag:grouphint/v1.0")] = value::array();
+                        tagGroup(resource, ch->groupHint.empty() ? ch->label : ch->groupHint, role);
+                        resource.data[U("version")] = version;
+                    });
+                }
+            }
+            cfg.channels = cfgs;
+            model->notify();
+        }
+
         void onRuntimeFlows(int channelIndex, channel::InputChannel::RuntimeFlows const& flows)
         {
             if (!accept.load())
@@ -638,66 +875,7 @@ namespace mxldl::nmosnode
                 {
                     continue;
                 }
-                rememberFlow(leg.id, flowId);
-                auto const* ch = channelFor(leg.channelIndex);
-                if (ch == nullptr)
-                {
-                    continue;
-                }
-                auto const version = web::json::value::string(nmos::make_version());
-                nmos::id oldFlow;
-                if (auto const sender = nmos::find_resource(model->node_resources, {us(leg.id), nmos::types::sender});
-                    sender != model->node_resources.end() && sender->data.has_field(U("flow_id")) && sender->data.at(U("flow_id")).is_string())
-                {
-                    oldFlow = sender->data.at(U("flow_id")).as_string();
-                }
-                if (oldFlow != us(flowId))
-                {
-                    nmos::resource flow;
-                    if (leg.kind == nmosroute::LegKind::Video)
-                    {
-                        flow = nmos::make_coded_video_flow(us(flowId), us(leg.sourceId), us(deviceId), rateOf(mode), mode.width, mode.height, interlaceOf(mode),
-                            nmos::colorspaces::BT709, nmos::transfer_characteristics::SDR, sdp::samplings::YCbCr_4_2_2, 10, videoMedia(*ch), model->settings);
-                        setLabel(flow, ch->label + " Video", "mxl-decklink flow");
-                    }
-                    else if (leg.kind == nmosroute::LegKind::Audio)
-                    {
-                        int count = 2;
-                        for (auto const& af : ch->audioFlows)
-                        {
-                            if (af.index == leg.audioIndex)
-                            {
-                                count = af.channelCount;
-                            }
-                        }
-                        flow = nmos::make_raw_audio_flow(us(flowId), us(leg.sourceId), us(deviceId), nmos::rational{48000, 1}, nmos::media_types::audio_float32, 32,
-                            model->settings);
-                        flow.data[U("channel_count")] = count;
-                        setLabel(flow, ch->label + " Audio", "mxl-decklink flow");
-                    }
-                    else
-                    {
-                        flow = nmos::make_sdianc_data_flow(us(flowId), us(leg.sourceId), us(deviceId), model->settings);
-                        flow.data[U("grain_rate")] = nmos::make_rational(ancRateOf(mode));
-                        setLabel(flow, ch->label + " Data", "mxl-decklink flow");
-                    }
-                    insert(*model, model->node_resources, std::move(flow));
-                    if (!oldFlow.empty())
-                    {
-                        nmos::erase_resource(model->node_resources, oldFlow);
-                    }
-                }
-                nmos::modify_resource(model->node_resources, us(leg.id), [&](nmos::resource& resource) {
-                    if (resource.data.has_field(U("flow_id")))
-                    {
-                        resource.data[U("flow_id")] = web::json::value::string(us(flowId));
-                    }
-                    resource.data[U("version")] = version;
-                });
-                nmos::modify_resource(model->connection_resources, us(leg.id), [&](nmos::resource& resource) {
-                    resource.data[U("active")][U("transport_params")][0][U("mxl_flow_id")] = web::json::value::string(us(flowId));
-                    resource.data[U("version")] = version;
-                });
+                replaceFlow(leg, flowId, mode);
             }
             model->notify();
         }
@@ -717,48 +895,81 @@ namespace mxldl::nmosnode
                     job = std::move(jobs.front());
                     jobs.pop();
                 }
-                auto cfgs = channels.channelConfigs();
-                auto known = knownDomains();
-                if (job.activation.masterEnable &&
-                    std::none_of(known.begin(), known.end(), [&](nmosroute::DomainBinding const& d) { return d.id == job.activation.domainId; }))
+                try
                 {
-                    refreshDomains(); // a domain created after the start
-                    known = knownDomains();
+                    runJob(job);
                 }
-                if (auto const err = nmosroute::applyActivation(cfgs, legs, job.activation, known, primaryDomainPath))
+                catch (std::exception const& ex)
                 {
-                    log::error("nmos_activation_rejected", {{"leg", job.activation.legId}, {"details", *err}});
-                    continue;
+                    log::error("nmos_activation_failed", {{"leg", job.activation.legId}, {"details", ex.what()}});
                 }
-                if (job.activation.flowId)
-                {
-                    rememberFlow(job.activation.legId, *job.activation.flowId);
-                }
-                auto const applied = channels.applyChannels(cfgs);
-                if (std::holds_alternative<std::string>(applied))
-                {
-                    log::error("nmos_activation_apply_failed", {{"leg", job.activation.legId}, {"details", std::get<std::string>(applied)}});
-                }
-                else
-                {
-                    log::info("nmos_activation_applied",
-                        {
-                            {"leg", job.activation.legId},
-                            {"master_enable", job.activation.masterEnable},
-                            {"domain_id", job.activation.domainId},
-                            {"flow_id", job.activation.flowId.value_or("")},
-                        });
-                    saveActivation(job, known);
-                    if (persist)
+            }
+        }
+
+        void runJob(Job const& job)
+        {
+            auto cfgs = channels.channelConfigs();
+            refreshDomains(); // domains come and go after the start
+            auto const known = knownDomains();
+            auto activation = job.activation;
+            bool const sender = isSender(activation.legId);
+            if (sender && activation.flowId && *activation.flowId == currentFlow(activation.legId))
+            {
+                // The flow it writes now. After a format change that id is
+                // derived from the configured one, which stays.
+                std::lock_guard const guard{modelMu}; // cfg
+                activation.flowId = configuredFlow(cfgs, activation.legId);
+            }
+            std::optional<std::string> err;
+            {
+                std::lock_guard const guard{modelMu}; // cfg
+                err = flowTaken(cfgs, activation);
+            }
+            if (!err)
+            {
+                err = nmosroute::applyActivation(cfgs, legs, activation, known, primaryDomainPath);
+            }
+            if (err)
+            {
+                log::error("nmos_activation_rejected", {{"leg", job.activation.legId}, {"details", *err}});
+                return;
+            }
+            auto const applied = channels.applyChannels(cfgs);
+            if (std::holds_alternative<std::string>(applied))
+            {
+                log::error("nmos_activation_apply_failed", {{"leg", job.activation.legId}, {"details", std::get<std::string>(applied)}});
+            }
+            else
+            {
+                log::info("nmos_activation_applied",
                     {
-                        try
-                        {
-                            persist();
-                        }
-                        catch (std::exception const& ex)
-                        {
-                            log::warn("nmos_activation_persist_failed", {{"details", ex.what()}});
-                        }
+                        {"leg", job.activation.legId},
+                        {"master_enable", job.activation.masterEnable},
+                        {"domain_id", job.activation.domainId},
+                        {"flow_id", job.activation.flowId.value_or("")},
+                    });
+                for (auto const index : std::get<channel::ChannelManager::ApplyResult>(applied).restarted)
+                {
+                    senderFlowsRestarted(cfgs, index);
+                }
+                {
+                    std::lock_guard const guard{modelMu};
+                    if (model != nullptr)
+                    {
+                        auto lock = model->write_lock();
+                        cfg.channels = cfgs;
+                    }
+                }
+                saveActivation(job, known);
+                if (persist)
+                {
+                    try
+                    {
+                        persist();
+                    }
+                    catch (std::exception const& ex)
+                    {
+                        log::warn("nmos_activation_persist_failed", {{"details", ex.what()}});
                     }
                 }
             }
@@ -782,21 +993,13 @@ namespace mxldl::nmosnode
             }
             nmosroute::SavedActivation saved;
             saved.legId = job.activation.legId;
-            for (auto const& leg : legs)
-            {
-                if (leg.id == saved.legId)
-                {
-                    saved.sender = leg.sender;
-                }
-            }
+            saved.sender = isSender(saved.legId);
             saved.masterEnable = job.activation.masterEnable;
             saved.domainId = job.activation.domainId;
-            for (auto const& d : known)
+            if (auto const* d = nmosroute::findDomain(known, saved.domainId, saved.sender ? std::nullopt : job.activation.flowId,
+                    saved.sender ? primaryDomainPath : std::string()))
             {
-                if (d.id == saved.domainId)
-                {
-                    saved.domainPath = d.path;
-                }
+                saved.domainPath = d->path;
             }
             saved.flowId = job.activation.flowId;
             saved.peerId = job.peerId;
@@ -872,11 +1075,42 @@ namespace mxldl::nmosnode
             cfg.channels = std::move(cfgs);
         }
 
-        nmosroute::Activation readActivation(nmos::resource const& connection)
+        /// A PATCH that could not be applied is refused here (400 with the
+        /// reason), so /active never shows it. Called with the model lock
+        /// held: no channel manager lock here.
+        void checkPatch(nmos::resource const& connection, web::json::value const& staged)
+        {
+            auto activation = readActivation(connection, staged);
+            bool const sender = connection.type == nmos::types::sender;
+            if (activation.domainId.empty() || activation.domainId == "auto")
+            {
+                activation.domainId = sender ? primaryDomainId : resolveReceiverDomain(activation.flowId.value_or(""));
+            }
+            auto const& flow = staged.at(U("transport_params")).at(0).at(U("mxl_flow_id"));
+            if (sender && flow.is_string() && flow.as_string() == U("auto"))
+            {
+                activation.flowId = currentFlow(activation.legId);
+            }
+            refreshDomains();
+            auto channelsCopy = cfg.channels;
+            auto err = flowTaken(cfg.channels, activation);
+            if (!err)
+            {
+                err = nmosroute::applyActivation(channelsCopy, legs, activation, knownDomains(), primaryDomainPath);
+            }
+            if (err)
+            {
+                log::warn("nmos_patch_refused", {{"leg", activation.legId}, {"details", *err}});
+                throw web::json::json_exception(us(*err));
+            }
+        }
+
+        /// `endpoint`: the /active or /staged of `connection`.
+        nmosroute::Activation readActivation(nmos::resource const& connection, web::json::value const& endpoint)
         {
             nmosroute::Activation activation;
             activation.legId = su(connection.id);
-            auto const& active = connection.data.at(U("active"));
+            auto const& active = endpoint;
             activation.masterEnable = active.at(U("master_enable")).as_bool();
             auto const& params = active.at(U("transport_params")).at(0);
             if (params.has_field(U("mxl_domain_id")) && params.at(U("mxl_domain_id")).is_string())
@@ -978,6 +1212,8 @@ namespace mxldl::nmosnode
                                                                        slog::base_gate&) -> web::json::value {
                                               throw std::runtime_error("MXL does not use a transport file");
                                           })
+                                          .on_validate_connection_resource_patch([this](nmos::resource const&, nmos::resource const& connection, web::json::value const& staged,
+                                                                                    slog::base_gate&) { checkPatch(connection, staged); })
                                           .on_resolve_auto([this](nmos::resource const& resource, nmos::resource const&, web::json::value& params) {
                                               if (!params.is_array() || params.size() == 0)
                                               {
@@ -1023,6 +1259,10 @@ namespace mxldl::nmosnode
                                           })
                                           .on_registration_changed([this](web::uri const& registrationUri) {
                                               isRegistered.store(!registrationUri.is_empty());
+                                              if (!registrationUri.is_empty())
+                                              {
+                                                  wasRegistered.store(true);
+                                              }
                                               log::info("nmos_registration",
                                                   {{"registered", !registrationUri.is_empty()},
                                                       {"registry", registrationUri.is_empty() ? "" : su(registrationUri.to_string())}});
@@ -1032,7 +1272,7 @@ namespace mxldl::nmosnode
                                               {
                                                   return;
                                               }
-                                              enqueue(readActivation(connection), readPeer(connection));
+                                              enqueue(readActivation(connection, connection.data.at(U("active"))), readPeer(connection));
                                           });
 
                 auto server = nmos::experimental::make_node_server(nodeModel, implementation, logModel, gate);
@@ -1121,11 +1361,17 @@ namespace mxldl::nmosnode
         return _impl && _impl->isRegistered.load();
     }
 
+    bool Node::registeredOnce() const
+    {
+        return _impl && _impl->wasRegistered.load();
+    }
+
     void Node::start()
     {
         _impl->channels.setRuntimeFlowsHandler([impl = _impl.get()](int index, channel::InputChannel::RuntimeFlows const& flows) {
             impl->onRuntimeFlows(index, flows);
         });
+        _impl->channels.setChannelsChangedHandler([impl = _impl.get()](std::vector<config::ChannelConfig> const& cfgs) { impl->onChannelsChanged(cfgs); });
         _impl->jobsThread = std::thread([impl = _impl.get()] { impl->workerLoop(); });
         _impl->serverThread = std::thread([impl = _impl.get()] { impl->serverMain(); });
 
@@ -1146,6 +1392,7 @@ namespace mxldl::nmosnode
         {
             return;
         }
+        _impl->channels.setChannelsChangedHandler(nullptr);
         if (_impl->model != nullptr)
         {
             {

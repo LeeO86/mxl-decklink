@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "taiclock.hpp"
 
+#include <cmath>
 #include <ctime>
 
 #include "logging.hpp"
@@ -12,6 +13,15 @@ namespace mxldl::util
         timespec ts{};
         ::clock_gettime(CLOCK_TAI, &ts);
         return static_cast<std::uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<std::uint64_t>(ts.tv_nsec);
+    }
+
+    int hostTaiOffset()
+    {
+        timespec tai{};
+        timespec utc{};
+        ::clock_gettime(CLOCK_TAI, &tai);
+        ::clock_gettime(CLOCK_REALTIME, &utc);
+        return static_cast<int>(std::lround(static_cast<double>(tai.tv_sec - utc.tv_sec) + static_cast<double>(tai.tv_nsec - utc.tv_nsec) / 1e9));
     }
 
     HardwareClockCalibrator::HardwareClockCalibrator(std::uint64_t recalibrationIntervalNs, std::uint64_t maxStepNs)

@@ -3,6 +3,7 @@
 // environment > file (MXL_CONFIG_FILE, flat env-var-keyed JSON) > default.
 #pragma once
 
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -54,6 +55,13 @@ namespace mxldl::config
             std::vector<std::string> changedKeys;
         };
 
+        /// A further check of an edit (`before`, `after`), run before anything is saved; returns the error message.
+        using EditCheck = std::function<std::optional<std::string>(Config const& before, Config const& after)>;
+        void setEditCheck(EditCheck check)
+        {
+            _editCheck = std::move(check);
+        }
+
         /// Applies changes to the FILE layer: `value` set → upsert, nullopt →
         /// remove. Env-supplied keys are rejected (§7.5.2), unknown keys are
         /// rejected, and the merged result must pass full validation before
@@ -76,6 +84,7 @@ namespace mxldl::config
         [[nodiscard]] EnvReader mergedReader(std::map<std::string, std::string> const& fileLayer) const;
 
         EnvReader _env;
+        EditCheck _editCheck; // set once at the start
         std::optional<std::string> _filePath;
         mutable std::mutex _mutex;
         std::map<std::string, std::string> _fileLayer;

@@ -2,6 +2,7 @@
 #include "housekeeping.hpp"
 
 #include <chrono>
+#include <map>
 
 #include "util/threading.hpp"
 
@@ -42,6 +43,7 @@ namespace mxldl::ops
     void Housekeeping::loop()
     {
         int gcCountdown = 0;
+        std::map<int, Labels> activeFlow; // per channel: the series that is 1
         while (_running.load())
         {
             _health.heartbeat();
@@ -56,7 +58,16 @@ namespace mxldl::ops
                     {"direction", config::directionName(v.cfg.direction)},
                     {"flow_id", v.activeVideoFlowId},
                 };
-                _metrics.gauge("mxl_decklink_active_video_flow_id", "Active video flow UUID (info metric, value is always 1)", labels).set(1.0);
+                auto const flowGauge = [this](Labels const& l) -> Gauge& {
+                    return _metrics.gauge("mxl_decklink_active_video_flow_id", "Active video flow UUID (info metric: 1 = active, 0 = a former flow)", l);
+                };
+                auto& last = activeFlow[v.cfg.index];
+                if (!last.empty() && last != labels)
+                {
+                    flowGauge(last).set(0.0);
+                }
+                flowGauge(labels).set(1.0);
+                last = std::move(labels);
             }
 
             // §2.2/mxl.h: periodic stale-flow garbage collection (~60 s).

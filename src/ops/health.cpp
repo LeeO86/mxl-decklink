@@ -19,13 +19,18 @@ namespace mxldl::ops
         _lastHeartbeatTai.store(util::taiNowNs());
     }
 
-    void HealthService::setReadyGate(std::function<bool()> gate)
+    void HealthService::setRegistration(std::function<Registration()> registration)
     {
-        _readyGate = std::move(gate);
+        _registration = std::move(registration);
     }
 
     HttpResponse HealthService::metricsText()
     {
+        if (_registration)
+        {
+            _metrics.gauge("mxl_decklink_nmos_registered", "The NMOS node is registered with the registry (0/1)").set(_registration().now ? 1 : 0);
+        }
+        _metrics.gauge("mxl_decklink_timing_trusted", "CLOCK_TAI has the current TAI-UTC offset (0/1)").set(util::timingTrusted() ? 1 : 0);
         return {200, "text/plain; version=0.0.4; charset=utf-8", _metrics.render()};
     }
 
@@ -43,19 +48,32 @@ namespace mxldl::ops
 
     HttpResponse HealthService::readyz()
     {
-        auto const healthy = _channels.healthyCount();
-        if (_readyGate && !_readyGate())
+        // §7.1: the flows exist and the node was registered once. A lost
+        // signal, a missing source or a registry lost later is in the body
+        // only.
+        auto const channelsReady = _channels.readyCount();
+        auto const registration = _registration ? _registration() : Registration{true, true};
+        std::string reason;
+        if (!registration.once)
         {
-            return {503, "text/plain; charset=utf-8", "nmos node is not registered\n"};
+            reason = "nmos node is not registered";
         }
-        if (healthy >= _cfg.minHealthyChannels)
+        else if (channelsReady < _cfg.minHealthyChannels)
         {
-            return {200, "text/plain; charset=utf-8", "ok\n"};
+            reason = "channels without their MXL flows";
         }
-
-        // §7.1: 503 with a JSON body listing per-channel state.
-        std::string body = "{\"healthy_channels\":" + std::to_string(healthy) +
-                           ",\"required\":" + std::to_string(_cfg.minHealthyChannels) + ",\"channels\":[";
+        std::string body = "{\"ready\":" + std::string(reason.empty() ? "true" : "false");
+        if (!reason.empty())
+        {
+            body += ",\"reason\":\"" + reason + "\"";
+        }
+        if (_registration)
+        {
+            body += ",\"nmos_registered\":" + std::string(registration.now ? "true" : "false");
+        }
+        body += ",\"timing_trusted\":" + std::string(util::timingTrusted() ? "true" : "false");
+        body += ",\"ready_channels\":" + std::to_string(channelsReady) + ",\"required\":" + std::to_string(_cfg.minHealthyChannels) +
+                ",\"channels\":[";
         bool first = true;
         for (auto const& v : _channels.channels())
         {
@@ -68,7 +86,7 @@ namespace mxldl::ops
                     channel::stateName(v.state) + "\"}";
         }
         body += "]}";
-        return {503, "application/json", body};
+        return {reason.empty() ? 200 : 503, "application/json", body};
     }
 
     HttpResponse HealthService::statusz()

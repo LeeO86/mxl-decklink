@@ -149,15 +149,8 @@ Everything else follows the spec directly:
   `CH0_`), mixing rejected; cross-checks: sub-device exists on card, ≤1 use per
   direction, no `auto` on outputs, flow-UUID uniqueness.
 - **§7 ops** — `/livez` (housekeeping heartbeat < 5 s), `/readyz`
-  (`MXL_HEALTH_MIN_HEALTHY_CHANNELS` threshold, JSON body on 503), `/statusz` (full
+  (`MXL_HEALTH_MIN_HEALTHY_CHANNELS` threshold, registered once, JSON body), `/statusz` (full
   report), `/metrics` with the complete §7.3 metric set and label conventions.
-- **Known issue (open, for a later release): shared reader handles.** MXL keeps one
-  reader per flow id per instance and only counts references
-  (`Instance::getFlowReader`, dmf-mxl/mxl@218ddaa `lib/internal/src/Instance.cpp`).
-  Two output channels that read the same flow of this function's own domain (shared
-  instance) therefore get the same `mxlFlowReader` and use it from two threads, against
-  SPEC §2 ("no handle sharing between threads"). Channels reading another function's
-  domain have their own instance and are not affected.
 
 ## 4. The mock backend (test strategy, not spec scope creep)
 
@@ -203,7 +196,7 @@ The abstraction is intentionally thin (value types + 3 interfaces) so the hot pa
    grains advance at the configured rate with plausible indices, (b) audio samples are
    readable and non-silent, (c) `/readyz` flips to 200, (d) `/metrics` exposes
    non-zero frame counters, (e) SIGTERM exits 143 within the grace period, and
-   (f) signal-loss injection degrades `/readyz` without killing the process.
+   (f) signal-loss injection degrades the channel without killing the process.
 3. **Config-failure tests**: invalid env exits 78 with a structured error line; mixed
    v1.0/v1.1 env exits 78.
 

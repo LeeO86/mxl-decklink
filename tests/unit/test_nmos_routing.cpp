@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <doctest/doctest.h>
+#include <mxl/flowinfo.h>
 
 #include "config/config.hpp"
 #include "mxlbridge/domainscan.hpp"
@@ -93,7 +94,7 @@ TEST_CASE("NMOS legs are stable and activations retarget one MXL flow")
 TEST_CASE("NMOS_SEED ids are stable and independent of the card id")
 {
     auto cfg = config::loadConfig(envOf({
-        {"NMOS_SEED", "sport-sa-decklink"},
+        {"NMOS_SEED", "studio-1-decklink"},
         {"CH0_DIRECTION", "input"},
         {"CH0_SUBDEVICE_INDEX", "0"},
         {"CH0_VIDEO_MODE", "HD1080p50"},
@@ -103,8 +104,8 @@ TEST_CASE("NMOS_SEED ids are stable and independent of the card id")
     auto const a = nmosroute::nodeIdFor(cfg, 1);
     auto const b = nmosroute::nodeIdFor(cfg, 2);
     CHECK(a == b);
-    CHECK(a == nmosroute::idFromSeed("sport-sa-decklink", "node"));
-    CHECK(nmosroute::idFromSeed("sport-sa-decklink", "node") != nmosroute::idFromSeed("sport-sa-decklink", "device"));
+    CHECK(a == nmosroute::idFromSeed("studio-1-decklink", "node"));
+    CHECK(nmosroute::idFromSeed("studio-1-decklink", "node") != nmosroute::idFromSeed("studio-1-decklink", "device"));
 }
 
 TEST_CASE("adoptOutputDomain refuses to overwrite a different id")
@@ -134,6 +135,49 @@ TEST_CASE("ensureDomainId writes a stable domain_def.json")
     std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     CHECK(body.find("\"tags\"") != std::string::npos);
     fs::remove_all(root);
+}
+TEST_CASE("of an origin and its mirror with one domain id, the directory with the newest data of the flow is read")
+{
+    auto const root = std::filesystem::temp_directory_path() / ("mxldl-double-" + std::to_string(::getpid()));
+    std::string const flow = "5fbec3b1-1b0f-417d-9059-8b94a47197ed";
+    auto const write = [&](char const* dir, std::uint64_t head) {
+        mxlFlowInfo info{};
+        info.version = 1;
+        info.runtime.headIndex = head;
+        std::filesystem::create_directories(root / dir / (flow + ".mxl-flow"));
+        std::ofstream(root / dir / (flow + ".mxl-flow") / "data", std::ios::binary).write(reinterpret_cast<char const*>(&info), sizeof info);
+    };
+    std::filesystem::create_directories(root / "origin");
+    write("mirror", 1000);
+    std::string const id = "11111111-1111-4111-8111-111111111111";
+    std::vector<nmosroute::DomainBinding> const domains = {{id, root / "origin"}, {id, root / "mirror"}};
+    CHECK(nmosroute::findDomain(domains, id, flow)->path == (root / "mirror").string());
+    CHECK(nmosroute::findDomain(domains, id)->path == (root / "origin").string());
+    write("origin", 900); // files left by a killed writer
+    CHECK(nmosroute::findDomain(domains, id, flow)->path == (root / "mirror").string());
+    write("origin", 1100);
+    CHECK(nmosroute::findDomain(domains, id, flow)->path == (root / "origin").string());
+    CHECK(nmosroute::findDomain(domains, "22222222-2222-4222-8222-222222222222", flow) == nullptr);
+    // The directory in use counts for senders (no flow), and for receivers only while it is live.
+    CHECK(nmosroute::findDomain(domains, id, std::nullopt, root / "mirror")->path == (root / "mirror").string());
+    CHECK(nmosroute::findDomain(domains, id, flow, root / "mirror")->path == (root / "origin").string());
+
+    // A sender goes off and on in its own domain, although a mirror with the same id is listed first.
+    config::ChannelConfig in;
+    in.direction = config::Direction::Input;
+    in.videoFlowId = *util::parseUuid(flow);
+    config::Config cfg;
+    cfg.nmosSeed = "double";
+    cfg.channels = {in};
+    auto const legs = nmosroute::enumerateLegs(cfg, 1);
+    for (bool const on : {false, true})
+    {
+        auto channels = cfg.channels;
+        CHECK_FALSE(nmosroute::applyActivation(channels, legs, {legs[0].id, on, id, flow}, domains, root / "mirror"));
+        CHECK(channels[0].videoMxlActive == on);
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
 }
 
 TEST_CASE("an edit in the web UI keeps the routes it does not touch")
@@ -172,4 +216,31 @@ TEST_CASE("an edit in the web UI keeps the routes it does not touch")
     CHECK(kept[0].videoFlowId == assigned);
     CHECK(kept[0].readerDomainPath.empty());
     CHECK(kept[0].audioFlows[0] == running[0].audioFlows[0]);
+}
+
+TEST_CASE("the id of another NMOS resource is no flow id for a sender: an edit is refused, a saved one is replaced at the start")
+{
+    config::Config cfg;
+    cfg.nmosSeed = "conflict";
+    config::ChannelConfig in;
+    in.direction = config::Direction::Input;
+    in.videoFlowId = *util::parseUuid("11111111-1111-4111-8111-111111111111");
+    in.audioEnable = false;
+    cfg.channels = {in};
+    CHECK(nmosroute::replaceConflictingFlowIds(cfg, 1).empty());
+    auto const ids = nmosroute::resourceIds(cfg, 1);
+    CHECK(ids.size() == 4); // node, device, source, sender
+    for (auto const& id : ids)
+    {
+        CAPTURE(id);
+        auto bad = cfg;
+        bad.channels[0].videoFlowId = *util::parseUuid(id);
+        CHECK(nmosroute::flowIdConflict(cfg, bad, 1));
+        CHECK_FALSE(nmosroute::flowIdConflict(bad, bad, 1)); // does not block other edits
+        auto again = bad;
+        CHECK(nmosroute::replaceConflictingFlowIds(bad, 1) == std::vector<std::string>{id});
+        CHECK_FALSE(ids.contains(bad.channels[0].videoFlowId.toString()));
+        CHECK(nmosroute::replaceConflictingFlowIds(again, 1).size() == 1);
+        CHECK(again.channels[0].videoFlowId == bad.channels[0].videoFlowId); // stable
+    }
 }

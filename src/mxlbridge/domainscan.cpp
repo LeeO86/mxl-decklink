@@ -13,6 +13,7 @@
 
 #include <mxl/flowinfo.h>
 #include <mxl/mxl.h>
+#include <mxl/time.h>
 
 #include "util/json.hpp"
 #include "util/logging.hpp"
@@ -289,6 +290,84 @@ namespace mxldl::mxlbridge
             out.push_back(std::move(flow));
         }
         return out;
+    }
+
+    std::optional<std::uint64_t> flowHead(std::string const& domainPath, std::string const& flowId)
+    {
+        auto const info = readFlowInfo(fs::path(domainPath) / (flowId + kFlowSuffix) / "data");
+        if (!info)
+        {
+            return std::nullopt;
+        }
+        return info->runtime.headIndex == MXL_UNDEFINED_INDEX ? 0 : info->runtime.headIndex;
+    }
+
+    bool flowIsLive(std::string const& domainPath, std::string const& flowId)
+    {
+        auto const info = readFlowInfo(fs::path(domainPath) / (flowId + kFlowSuffix) / "data");
+        return info && info->runtime.headIndex != MXL_UNDEFINED_INDEX &&
+               ::mxlIndexToTimestamp(&info->config.common.grainRate, info->runtime.headIndex) + 500'000'000ULL > ::mxlGetTime();
+    }
+
+    void prepareOwnFlow(OutputDomainSpec const& spec, std::string const& flowId)
+    {
+        if (!spec.id)
+        {
+            return;
+        }
+        std::error_code ec;
+        if (!fs::exists(fs::path(spec.path) / kDomainDefFile, ec))
+        {
+            log::warn("mxl_domain_created_again", {{"path", spec.path}, {"details", "domain_def.json was removed while the function runs"}});
+        }
+        (void)adoptOutputDomain(spec);
+        auto const dir = fs::path(spec.path) / (flowId + kFlowSuffix);
+        if (fs::is_directory(dir, ec) && !fs::exists(dir / "data", ec))
+        {
+            log::warn("mxl_flow_leftover_removed", {{"path", dir.string()}});
+            fs::remove_all(dir, ec);
+        }
+    }
+
+    bool hasActiveWriter(std::string const& domainPath)
+    {
+        std::error_code ec;
+        for (fs::directory_iterator it(domainPath, ec), end; !ec && it != end; it.increment(ec))
+        {
+            if (it->path().extension() == kFlowSuffix && flowActive(it->path() / "data"))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::optional<std::string> removeOutputDomain(std::string const& domainPath, std::string const& id)
+    {
+        fs::path const dir(domainPath);
+        auto const def = readJsonObject(dir / kDomainDefFile);
+        if (!def || getString(*def, "id") != id)
+        {
+            return "domain_def.json no longer has the id " + id;
+        }
+        if (hasActiveWriter(domainPath))
+        {
+            return "another process writes a flow in it";
+        }
+        std::error_code ec;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        {
+            std::error_code missing;
+            if (fs::exists(it->path() / kDomainDefFile, missing))
+            {
+                return "it contains another domain: " + it->path().string();
+            }
+        }
+        if (!ec)
+        {
+            fs::remove_all(dir, ec);
+        }
+        return ec ? std::optional<std::string>(ec.message()) : std::nullopt;
     }
 
     bool pathIsUnderRoot(std::string const& path, std::string const& root)

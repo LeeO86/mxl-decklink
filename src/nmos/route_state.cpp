@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "nmos/route_state.hpp"
 
-#include <cerrno>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <picojson/picojson.h>
 
+#include "util/atomicfile.hpp"
 #include "util/json.hpp"
 #include "util/logging.hpp"
 #include "util/uuid.hpp"
@@ -33,64 +29,6 @@ namespace mxldl::nmosroute
                 return std::nullopt;
             }
             return it->second.get<std::string>();
-        }
-
-        DomainBinding const* findDomain(std::vector<DomainBinding> const& domains, std::string const& id)
-        {
-            for (auto const& d : domains)
-            {
-                if (d.id == id)
-                {
-                    return &d;
-                }
-            }
-            return nullptr;
-        }
-
-        /// Writes `text` to `path` and flushes it to the disk. Empty on
-        /// success, else the error.
-        std::string writeDurably(std::string const& path, std::string const& text)
-        {
-            int const fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-            if (fd < 0)
-            {
-                return "cannot open " + path + ": " + std::strerror(errno);
-            }
-            std::size_t done = 0;
-            while (done < text.size())
-            {
-                auto const n = ::write(fd, text.data() + done, text.size() - done);
-                if (n < 0 && errno == EINTR)
-                {
-                    continue;
-                }
-                if (n <= 0)
-                {
-                    auto const err = std::string("cannot write ") + path + ": " + std::strerror(errno);
-                    ::close(fd);
-                    return err;
-                }
-                done += static_cast<std::size_t>(n);
-            }
-            if (::fsync(fd) != 0)
-            {
-                auto const err = std::string("fsync ") + path + ": " + std::strerror(errno);
-                ::close(fd);
-                return err;
-            }
-            ::close(fd);
-            return {};
-        }
-
-        /// The rename itself is durable only once its directory is synced.
-        void syncDirectory(std::filesystem::path const& dir)
-        {
-            int const fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (fd >= 0)
-            {
-                (void)::fsync(fd);
-                ::close(fd);
-            }
         }
 
         Leg const* findLeg(std::vector<Leg> const& legs, std::string const& id)
@@ -248,21 +186,11 @@ namespace mxldl::nmosroute
         {
             std::filesystem::create_directories(dir, ec);
         }
-        // Atomic and durable: write and fsync a temp file, rename it over the
-        // file, fsync the directory.
-        auto const tmp = _path + ".tmp";
-        if (auto const failed = writeDurably(tmp, text); !failed.empty())
+        if (auto const failed = util::writeFileAtomic(_path, text); !failed.empty())
         {
             log::error("route_state_write_failed", {{"path", _path}, {"details", failed + " (is the config volume writable?)"}});
             return false;
         }
-        std::filesystem::rename(tmp, _path, ec);
-        if (ec)
-        {
-            log::error("route_state_write_failed", {{"path", _path}, {"details", ec.message()}});
-            return false;
-        }
-        syncDirectory(dir);
         return true;
     }
 
@@ -335,7 +263,7 @@ namespace mxldl::nmosroute
             {
                 activation.domainId = s.domainId;
                 activation.flowId = s.flowId;
-                auto const* domain = findDomain(domains, s.domainId);
+                auto const* domain = findDomain(domains, s.domainId, s.sender ? std::nullopt : s.flowId, s.sender ? primaryDomainPath : std::string());
                 if (domain == nullptr && s.masterEnable)
                 {
                     if (s.domainPath.empty())

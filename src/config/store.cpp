@@ -8,6 +8,7 @@
 #include <picojson/picojson.h>
 #include <unistd.h>
 
+#include "util/atomicfile.hpp"
 #include "util/json.hpp"
 #include "util/logging.hpp"
 
@@ -274,13 +275,20 @@ namespace mxldl::config
         try
         {
             newConfig = loadConfig(mergedReader(candidate));
+            if (_editCheck)
+            {
+                if (auto const err = _editCheck(loadConfig(mergedReader(_fileLayer)), newConfig))
+                {
+                    return *err;
+                }
+            }
         }
         catch (ConfigError const& e)
         {
             return std::string(e.what());
         }
 
-        // Persist atomically (§4.5): temp file + rename.
+        // Persist atomically (§4.5): temp file, fsync, rename.
         {
             std::string json = "{\n";
             bool first = true;
@@ -301,25 +309,9 @@ namespace mxldl::config
                 std::error_code ec;
                 std::filesystem::create_directories(dir, ec);
             }
-            auto const tmp = *_filePath + ".tmp";
+            if (auto const failed = util::writeFileAtomic(*_filePath, json); !failed.empty())
             {
-                std::ofstream out(tmp, std::ios::trunc);
-                if (!out)
-                {
-                    return "cannot write configuration file " + tmp + " (is the config volume mounted writable?)";
-                }
-                out << json;
-                out.flush();
-                if (!out)
-                {
-                    return "short write to " + tmp;
-                }
-            }
-            std::error_code ec;
-            std::filesystem::rename(tmp, *_filePath, ec);
-            if (ec)
-            {
-                return "cannot replace " + *_filePath + ": " + ec.message();
+                return failed + " (is the config volume mounted writable?)";
             }
         }
 
