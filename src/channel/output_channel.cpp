@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <string>
 
@@ -450,7 +451,17 @@ namespace mxldl::channel
                 }
             }
 
-            _sourceUnavailable = false;
+            // A source that has only invalid grains must not switch the card's
+            // output on and off at every try.
+            if (!waitForShowableGrain())
+            {
+                log::warn("source_has_no_valid_grain",
+                    {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"flow_id", _cfg.videoFlowId.toString()}});
+                tearDownStreaming();
+                return false;
+            }
+
+            _sourceUnavailable = false; // from here on a failure waits longer: the output is enabled
             _playback = _subDevice.openPlayback();
             if (!_playback)
             {
@@ -610,7 +621,6 @@ namespace mxldl::channel
                                 {"details", "no grain from the source flow; the bring-up fails and retries"},
                             });
                     }
-                    _sourceUnavailable = true;
                     tearDownStreaming();
                     return false;
                 }
@@ -697,7 +707,6 @@ namespace mxldl::channel
                             {"head_index", head},
                             {"read_offset_grains", _readOffset},
                         });
-                    _sourceUnavailable = true;
                     tearDownStreaming();
                     return false;
                 }
@@ -758,6 +767,30 @@ namespace mxldl::channel
         }
     }
 
+    bool OutputChannel::waitForShowableGrain()
+    {
+        auto const until = steadyNowNs() + static_cast<std::uint64_t>(_cfg.readerTimeoutMs) * 1'000'000ULL + 200'000'000ULL;
+        auto const depth = static_cast<std::uint64_t>(_cfg.outputPrerollGrains) + 1;
+        do
+        {
+            auto const head = _videoReader->headIndex();
+            if (head == 0)
+            {
+                return true; // no grain yet: the preroll waits for the first one
+            }
+            for (std::uint64_t i = 0; i < depth && i < head; ++i)
+            {
+                mxlbridge::VideoReader::Grain grain{};
+                if (_videoReader->getGrain(head - i, 0, grain) == MXL_STATUS_OK && (grain.info.flags & MXL_GRAIN_FLAG_INVALID) == 0)
+                {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } while (_running.load() && steadyNowNs() < until);
+        return false;
+    }
+
     std::optional<std::string> OutputChannel::formatMismatch() const
     {
         auto const rate = _videoRate;
@@ -766,8 +799,9 @@ namespace mxldl::channel
             return "the flow has " + std::to_string(rate.numerator) + "/" + std::to_string(rate.denominator) + " frames/s, the output mode " +
                    std::to_string(_mode.rateNumerator) + "/" + std::to_string(_mode.rateDenominator);
         }
-        if (_videoConfig.discrete.sliceSizes[0] != util::v210RowBytes(_mode.width) ||
-            (_videoReader->frameHeight() != 0 && _videoReader->frameHeight() != _mode.height))
+        auto const height = _videoReader->frameHeight();
+        bool const heightOk = height == 0 || height == _mode.height || (height == 480 && _mode.height == 486); // 480-line NTSC
+        if (_videoConfig.discrete.sliceSizes[0] != util::v210RowBytes(_mode.width) || !heightOk)
         {
             return "the flow has another frame size than the output mode (" + std::to_string(_mode.width) + "x" + std::to_string(_mode.height) + ")";
         }
@@ -1018,6 +1052,18 @@ namespace mxldl::channel
             bytes = grain.payload;
             size = grain.info.grainSize;
             _lastFrame.assign(bytes, bytes + size);
+            if (auto const full = static_cast<std::size_t>(util::v210RowBytes(_mode.width)) * _mode.height; size < full)
+            {
+                // 480 lines on an NTSC output (486): black below the picture.
+                static constexpr std::uint32_t kBlack[4] = {0x20010200, 0x04080040, 0x20010200, 0x04080040};
+                _lastFrame.resize(full);
+                for (auto at = size; at + sizeof kBlack <= full; at += sizeof kBlack)
+                {
+                    std::memcpy(_lastFrame.data() + at, kBlack, sizeof kBlack);
+                }
+                bytes = _lastFrame.data();
+                size = full;
+            }
         }
         else if (!_lastFrame.empty())
         {

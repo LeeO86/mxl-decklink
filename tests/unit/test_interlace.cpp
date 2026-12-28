@@ -32,6 +32,13 @@ namespace fs = std::filesystem;
 
 namespace
 {
+    /// tmpfs when there is one: on a busy disk the writer can stall longer than the tests wait.
+    fs::path testRoot()
+    {
+        std::error_code ec;
+        return fs::is_directory("/dev/shm", ec) ? fs::path("/dev/shm") : fs::temp_directory_path();
+    }
+
     /// A frame whose every byte of line r is the low byte of r * 7 + column.
     std::vector<std::uint8_t> makeFrame(std::size_t rowBytes, std::uint32_t height)
     {
@@ -179,7 +186,7 @@ TEST_CASE("field order and ANC rate of the interlaced modes")
 
 TEST_CASE("an interlaced flow written field by field reads back as woven frames (tff PAL, bff NTSC)")
 {
-    auto const path = fs::temp_directory_path() / ("mxldl-interlace-" + std::to_string(::getpid()));
+    auto const path = testRoot() / ("mxldl-interlace-" + std::to_string(::getpid()));
     fs::remove_all(path);
     {
         mxlbridge::Domain domain(path.string());
@@ -395,7 +402,7 @@ namespace
 
 TEST_CASE("input channel, interlaced capture: two field grains per frame at 2k, 2k + 1, ANC per field at the field rate")
 {
-    auto const path = fs::temp_directory_path() / ("mxldl-interlace-in-" + std::to_string(::getpid()));
+    auto const path = testRoot() / ("mxldl-interlace-in-" + std::to_string(::getpid()));
     fs::remove_all(path);
     {
         mxlbridge::Domain domain(path.string());
