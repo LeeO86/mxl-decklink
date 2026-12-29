@@ -94,7 +94,11 @@ namespace mxldl::channel
         bool bringUp();
         void tearDownStreaming();
         void handleFrame(dl::VideoFrameView const& video, dl::AudioPacketView const* audio);
-        void skipAudio(mxlRational const& frameRate, util::FrameClock::Step const& step);
+        void countSlip(std::int64_t slip, std::uint64_t tai);
+        /// Moves the audio when it has been off `wanted`, the place of its
+        /// picture, for a second.
+        void keepAudioWithPicture(std::uint64_t wanted, mxlRational const& frameRate, std::size_t packetSamples);
+        void writeSilence(std::uint64_t endIndex, std::size_t samples);
         void handleFormatChange(dl::FormatChange const& fc);
         void performFormatChange();
         std::uint64_t frameTimestampTai(dl::VideoFrameView const& video);
@@ -163,6 +167,12 @@ namespace mxldl::channel
         // Audio index continuity (§3.4).
         std::uint64_t _nextAudioEndIndex = 0;
         bool _audioIndexValid = false;
+        std::int64_t _audioOffset = 0; // of the audio's end from the index of its picture, samples
+        int _audioOffFrames = 0; // frames in a row with another distance
+        std::size_t _audioSurplus = 0; // samples still to be left out
+
+        std::uint64_t _slipLogTai = 0; // last input_frame_slip line; 0 = none
+        std::uint64_t _slipsNotLogged = 0;
 
         // Conversion scratch (8-bit expansion, §3.3).
         std::vector<std::uint8_t> _conversionBuffer;

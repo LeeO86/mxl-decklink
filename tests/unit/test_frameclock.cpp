@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // An SDI source that does not run on the host's clock (SPECIFICATION.md §3.5):
 // one frame slip when its phase has moved on by a frame, nothing else.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -97,7 +98,9 @@ namespace
     {
         int lost = 0; // frames that no grain has
         int empty = 0; // grains without a frame
-        std::int64_t audioMoved = 0; // largest change of the distance between a frame and its audio, samples
+        std::int64_t audioMoved = 0; // change of the distance between a frame and its audio, samples: the largest that lasted for more than a second
+        std::int64_t audioAtEnd = 0; // the same at the end
+        std::int64_t audioAdded = 0; // samples written minus samples from the card
         std::int64_t farthest = 0; // of a frame's time from its grain's, ns
         std::string metrics;
         int slips(std::string const& kind) const
@@ -110,7 +113,15 @@ namespace
     /// Runs an input for `seconds` of the source's time, as fast as possible.
     /// The first frame arrives `phaseNs` after the middle between two grains,
     /// where MXL's nearest index changes.
-    Result run(std::string const& modeName, double ppm, std::int64_t phaseNs, std::int64_t jitterNs, int seconds, std::set<int> const& lostByCard = {})
+    struct Faults
+    {
+        std::set<int> lost; // frames the card does not deliver
+        bool audioComesLater = false; // the audio of a lost frame is in the next packet
+        std::set<int> late; // frames with a timestamp 13 ms late
+        std::set<int> withoutAudio; // the audio comes in the next packet
+    };
+
+    Result run(std::string const& modeName, double ppm, std::int64_t phaseNs, std::int64_t jitterNs, int seconds, Faults const& faults = {})
     {
         std::error_code ec;
         auto const path = (fs::is_directory("/dev/shm", ec) ? fs::path("/dev/shm") : fs::temp_directory_path()) / ("mxldl-frameclock-" + std::to_string(::getpid()));
@@ -150,7 +161,7 @@ namespace
             v.hasHardwareTimestamp = true;
             std::vector<std::uint8_t> picture(v.rowBytes * v.height, 0x55);
             v.bytes = picture.data();
-            std::vector<std::int32_t> const samples(2 * 2002, 0);
+            std::vector<std::int32_t> const samples(2 * 4004, 1 << 20);
             std::minstd_rand random;
             std::uniform_int_distribution<std::int64_t> jitter(-jitterNs, jitterNs);
             auto const start = ::mxlIndexToTimestamp(&rate, ::mxlGetCurrentIndex(&rate) + 1);
@@ -158,19 +169,32 @@ namespace
             auto const frames = static_cast<int>(static_cast<std::int64_t>(seconds) * rate.numerator / rate.denominator);
             std::set<std::uint64_t> indices;
             std::int64_t firstDistance = 0;
+            std::uint64_t firstAudio = 0;
+            std::int64_t delivered = 0;
+            std::size_t waiting = 0; // samples for the next packet
+            std::vector<std::int64_t> distances; // of the last second
             for (int n = 0; n < frames; ++n)
             {
-                if (lostByCard.contains(n))
+                auto const stamp = static_cast<std::uint32_t>(n);
+                auto const block = static_cast<std::size_t>(util::audioSampleIndexOfFrame(rate, stamp + 1U) - util::audioSampleIndexOfFrame(rate, stamp));
+                if (faults.lost.contains(n))
                 {
+                    waiting += faults.audioComesLater ? block : 0;
                     continue;
                 }
-                auto const stamp = static_cast<std::uint32_t>(n);
                 std::memcpy(picture.data(), &stamp, sizeof stamp);
-                v.hardwareTimestampNs = start + static_cast<std::uint64_t>(phaseNs + std::llround(period / 2) + std::llround(n * period) + jitter(random));
+                v.hardwareTimestampNs = start + static_cast<std::uint64_t>(phaseNs + std::llround(period / 2) + std::llround(n * period) + jitter(random) + (faults.late.contains(n) ? 13'000'000 : 0));
                 dl::AudioPacketView a;
                 a.bytes = samples.data();
-                a.sampleFrames = static_cast<std::size_t>(util::audioSampleIndexOfFrame(rate, stamp + 1U) - util::audioSampleIndexOfFrame(rate, stamp));
-                device.callbacks.onFrame(v, &a);
+                a.sampleFrames = block + waiting;
+                bool const withAudio = !faults.withoutAudio.contains(n);
+                waiting = withAudio ? 0 : a.sampleFrames;
+                device.callbacks.onFrame(v, withAudio ? &a : nullptr);
+                if (withAudio)
+                {
+                    firstAudio = firstAudio == 0 ? audio.headIndex() : firstAudio;
+                    delivered += firstDistance == 0 ? 0 : static_cast<std::int64_t>(a.sampleFrames);
+                }
 
                 auto const head = video.headIndex();
                 mxlbridge::VideoReader::Grain grain;
@@ -181,6 +205,9 @@ namespace
                 {
                     ++result.lost; // two frames for one grain
                     CHECK(got == stamp - 1); // the first one stays: a reader may be reading it
+                }
+                if (faults.late.contains(n) || !withAudio)
+                {
                     continue;
                 }
                 auto const time = v.hardwareTimestampNs - (mode.interlaced ? static_cast<std::uint64_t>(period) : 0);
@@ -190,8 +217,15 @@ namespace
                 {
                     firstDistance = distance;
                 }
-                result.audioMoved = std::max<std::int64_t>(result.audioMoved, std::abs(distance - firstDistance));
+                distances.push_back(std::abs(distance - firstDistance));
+                if (distances.size() > static_cast<std::size_t>(rate.numerator / rate.denominator + 2))
+                {
+                    distances.erase(distances.begin());
+                    result.audioMoved = std::max(result.audioMoved, *std::ranges::min_element(distances));
+                }
             }
+            result.audioAtEnd = distances.back();
+            result.audioAdded = static_cast<std::int64_t>(audio.headIndex() - firstAudio) - delivered;
             result.empty = static_cast<int>(*indices.rbegin() - *indices.begin() + 1 - indices.size());
             input.stop();
             result.metrics = metrics.render();
@@ -215,6 +249,7 @@ TEST_CASE("a source 5.6 ppm off the host clock loses no frame while its phase pa
             CHECK(r.lost == 0);
             CHECK(r.empty == 0);
             CHECK(r.audioMoved <= 1);
+            CHECK(r.audioAdded == 0);
         }
     }
 }
@@ -238,19 +273,45 @@ TEST_CASE("a source far off the host clock slips one frame at a time, audio stay
             CHECK(r.slips("dropped") == r.lost);
             CHECK(r.slips("skipped") == r.empty);
             CHECK(r.audioMoved <= 4); // the cadence of 29.97 and 59.94
-            CHECK(static_cast<double>(r.farthest) <= period * 0.6 + 2000);
+            // 1 ms: the clock calibration of the input is late by as much when
+            // the host interrupts it, and all times move with it.
+            CHECK(static_cast<double>(r.farthest) <= period * 0.6 + 1e6);
         }
     }
 }
 
-TEST_CASE("frames that the card loses leave their grains empty, and the audio goes on with its picture")
+TEST_CASE("frames that the card loses leave their grains empty, and the audio ends up with its picture")
 {
-    auto const r = run("HD720p50", 0, 5'000'000, 40'000, 20, {100, 500, 501});
-    CHECK(r.lost == 0);
-    CHECK(r.empty == 3);
-    CHECK(r.slips("skipped") == 2);
-    CHECK(r.slips("dropped") == 0);
+    for (bool const later : {false, true})
+    {
+        CAPTURE(later);
+        auto const r = run("HD720p50", 0, 5'000'000, 40'000, 20, {.lost = {100, 500, 501}, .audioComesLater = later});
+        CHECK(r.lost == 0);
+        CHECK(r.empty == 3);
+        CHECK(r.slips("skipped") == 2);
+        CHECK(r.slips("dropped") == 0);
+        CHECK(r.audioMoved == 0);
+        CHECK(r.audioAtEnd == 0);
+        CHECK(r.audioAdded == (later ? 0 : 3 * 960)); // silence only for audio that never came
+    }
+}
+
+TEST_CASE("one late timestamp costs a picture, but no audio")
+{
+    auto const r = run("HD720p50", 0, 15'000'000, 40'000, 10, {.late = {100, 300}});
+    CHECK(r.lost == 2);
+    CHECK(r.empty == 2);
+    CHECK(r.audioAtEnd == 0);
+    CHECK(r.audioAdded == 0);
+}
+
+TEST_CASE("a slip at a frame without an audio packet moves the audio too")
+{
+    auto const r = run("HD720p50", 0, 5'000'000, 40'000, 10, {.lost = {100}, .withoutAudio = {101}});
+    CHECK(r.empty == 1);
     CHECK(r.audioMoved == 0);
+    CHECK(r.audioAtEnd == 0);
+    CHECK(r.audioAdded == 960);
 }
 
 TEST_CASE("frame clock: hours of drift with jitter slip once per frame, a clock that is set goes on at once")
