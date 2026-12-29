@@ -166,6 +166,49 @@ TEST_CASE("invalid merges are rejected atomically (§4.5)")
     CHECK(store.effectiveConfig().channels.size() == 1);
 }
 
+TEST_CASE("a new video mode of an input gives its video and ANC flow new ids; the audio ids and ids of the environment stay")
+{
+    TempDir tmp;
+    auto const file = (tmp.path / "cfg.json").string();
+    std::string const videoId = "169feb2c-3fae-42a5-ae2e-f6f8cbce29cf";
+    std::string const ancId = "7c0e8a53-0c0c-4f5a-8a55-0b8f3f2d9c11";
+    std::string const audioId = "2f0c7c43-7f3e-4b0e-9d1b-0f6f2a1b7d22";
+    ConfigStore store(envOf(baseEnv(file)));
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({
+        {"CH1_DIRECTION", "input"},
+        {"CH1_SUBDEVICE_INDEX", "1"},
+        {"CH1_VIDEO_MODE", "HD1080p50"},
+        {"CH1_MXL_VIDEO_FLOW_ID", videoId},
+        {"CH1_VIDEO_ANC_ENABLE", "true"},
+        {"CH1_MXL_ANC_FLOW_ID", ancId},
+        {"CH1_AF0_FLOW_ID", audioId},
+        {"CH1_AF0_CHANNEL_COUNT", "2"},
+        {"CH1_AF0_MAP", "0,1"},
+    })));
+    auto const id = [&](std::string const& key) { return *store.effectiveValue(key); };
+    CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == videoId);
+
+    // The web UI sends the whole form, with the old id.
+    auto const result = store.update({{"CH1_VIDEO_MODE", "HD1080p25"}, {"CH1_MXL_VIDEO_FLOW_ID", videoId}});
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(result));
+    auto const second = id("CH1_MXL_VIDEO_FLOW_ID");
+    CHECK(second != videoId);
+    CHECK(std::get<ConfigStore::UpdateResult>(result).config.channels[1].videoFlowId.toString() == second);
+    CHECK(id("CH1_MXL_ANC_FLOW_ID") != ancId);
+    CHECK(id("CH1_AF0_FLOW_ID") == audioId);
+    CHECK(ConfigStore(envOf(baseEnv(file))).effectiveValue("CH1_MXL_VIDEO_FLOW_ID") == second);
+
+    // Nothing but the mode counts, and an id that comes with the change is taken.
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH1_LABEL", "x"}, {"CH1_VIDEO_MODE", "HD1080p25"}})));
+    CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == second);
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH1_VIDEO_MODE", "HD720p50"}, {"CH1_MXL_VIDEO_FLOW_ID", videoId}})));
+    CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == videoId);
+
+    // An id of the environment stays (warning in the log).
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH0_VIDEO_MODE", "HD720p50"}})));
+    CHECK(id("CH0_MXL_VIDEO_FLOW_ID") == "5fbec3b1-1b0f-417d-9059-8b94a47197ed");
+}
+
 TEST_CASE("unknown file keys are rejected at load (§4.5)")
 {
     TempDir tmp;

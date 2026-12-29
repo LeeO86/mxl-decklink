@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "store.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -36,6 +37,47 @@ namespace mxldl::config
                 return *p;
             }
             return configDirectory(env) + "/mxl-decklink.json";
+        }
+
+        /// The format of a flow never changes during the life of its id: an
+        /// input that gets another video mode gets new ids for its video and
+        /// ANC flow, unless the change brings its own. An id that does not come
+        /// from the file cannot be replaced here. True when `file` was changed.
+        bool newFlowIds(Config const& before, Config const& after, std::map<std::string, std::string>& file, std::vector<std::string>& changedKeys)
+        {
+            bool changed = false;
+            for (auto const& ch : after.channels)
+            {
+                auto const old = std::ranges::find(before.channels, ch.index, &ChannelConfig::index);
+                if (old == before.channels.end() || old->direction != Direction::Input || ch.direction != Direction::Input ||
+                    old->videoModeName == ch.videoModeName)
+                {
+                    continue;
+                }
+                auto const replace = [&](std::string const& name, std::optional<util::Uuid> const& oldId, std::optional<util::Uuid> const& id) {
+                    if (!id || id != oldId)
+                    {
+                        return;
+                    }
+                    auto const key = "CH" + std::to_string(ch.index) + "_" + name;
+                    auto const it = file.find(key);
+                    if (it == file.end())
+                    {
+                        log::warn("flow_id_kept_for_new_format",
+                            {{"channel_index", ch.index}, {"flow_id", id->toString()}, {"details", key + " is set by the environment: set a new id there"}});
+                        return;
+                    }
+                    it->second = util::deriveUuid(*id, ch.videoModeName).toString();
+                    if (std::ranges::find(changedKeys, key) == changedKeys.end())
+                    {
+                        changedKeys.push_back(key);
+                    }
+                    changed = true;
+                };
+                replace("MXL_VIDEO_FLOW_ID", old->videoFlowId, ch.videoFlowId);
+                replace("MXL_ANC_FLOW_ID", old->ancFlowId, ch.ancFlowId);
+            }
+            return changed;
         }
     }
 
@@ -287,9 +329,14 @@ namespace mxldl::config
         try
         {
             newConfig = loadConfig(mergedReader(candidate));
+            auto const oldConfig = loadConfig(mergedReader(_fileLayer));
+            if (newFlowIds(oldConfig, newConfig, candidate, changedKeys))
+            {
+                newConfig = loadConfig(mergedReader(candidate));
+            }
             if (_editCheck)
             {
-                if (auto const err = _editCheck(loadConfig(mergedReader(_fileLayer)), newConfig))
+                if (auto const err = _editCheck(oldConfig, newConfig))
                 {
                     return *err;
                 }
