@@ -1,8 +1,9 @@
 name: Container
 
-# main -> nightly-dev + git-<sha7>. A vX.Y.Z tag -> X.Y.Z / X.Y / X, then the
-# GitHub release with the CHANGELOG section, the image digest and the
-# Kubernetes example. A published X.Y.Z image is never pushed again.
+# main -> nightly-dev + git-<sha7>. A vX.Y.Z tag -> all tests of ci.yaml, then
+# the image X.Y.Z (no tag that moves), then the GitHub release with the
+# CHANGELOG section, the image digest and the Kubernetes example. A published
+# X.Y.Z image is never pushed again.
 
 on:
   push:
@@ -19,7 +20,17 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  # A release image is only built from a commit that passes every unit and
+  # integration test, also when the workflow is started by hand on a tag.
+  tests:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/ci.yaml
+    permissions:
+      contents: read
+
   build-and-push:
+    needs: tests
+    if: ${{ !cancelled() && (needs.tests.result == 'success' || (needs.tests.result == 'skipped' && !startsWith(github.ref, 'refs/tags/'))) }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -51,7 +62,10 @@ jobs:
         env:
           IMAGE: ${{ steps.image.outputs.name }}
         run: |
-          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "::error::${GITHUB_REF#refs/tags/} is not a version tag (vX.Y.Z)"
+            exit 1
+          elif [[ "$GITHUB_REF" != refs/tags/v* ]]; then
             echo "version=nightly-dev" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -64,8 +78,12 @@ jobs:
           fi
           grep -qxF "## ${tag}" CHANGELOG.md || { echo "::error file=CHANGELOG.md::no section '## ${tag}'"; exit 1; }
           grep -qF "image: ${IMAGE}:${tag}" deploy/mxl-decklink.yaml || { echo "::error file=deploy/mxl-decklink.yaml::does not use ${IMAGE}:${tag}"; exit 1; }
-          if docker buildx imagetools inspect "${IMAGE}:${tag}" >/dev/null 2>&1; then
+          # Only the answer "not found" lets the push go on, not a network or login error.
+          if answer="$(docker buildx imagetools inspect "${IMAGE}:${tag}" 2>&1)"; then
             echo "::error::${IMAGE}:${tag} already exists; a release tag is never moved (tag a new version instead)"
+            exit 1
+          elif [[ "$answer" != *"${IMAGE}:${tag}: not found"* ]]; then
+            echo "::error::cannot tell whether ${IMAGE}:${tag} exists: ${answer}"
             exit 1
           fi
           echo "version=$tag" >> "$GITHUB_OUTPUT"
@@ -75,14 +93,12 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ steps.image.outputs.name }}
-          # Releases (v* tags) → X.Y.Z / X.Y / X. Pushes to main also get
-          # nightly-dev and git-<sha7>. `latest` is not published (it would move).
+          # Releases (v* tags) → X.Y.Z only; X.Y, X and `latest` would move.
+          # Pushes to main → nightly-dev and git-<sha7>.
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
             type=raw,value=nightly-dev,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
-            type=sha,prefix=git-,format=short
+            type=sha,prefix=git-,format=short,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
           flavor: |
             latest=false
           labels: |
@@ -114,7 +130,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && needs.build-and-push.result == 'success' && startsWith(github.ref, 'refs/tags/v') }}
     needs: build-and-push
     runs-on: ubuntu-24.04
     permissions:
