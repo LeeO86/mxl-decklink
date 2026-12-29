@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 #include <mxl/time.h>
 
@@ -42,17 +43,27 @@ namespace mxldl::util
                 _last = indexOf(period / 20);
                 _usual = after(*_last);
                 _early = std::max<std::int64_t>(0, margin - _usual);
+                _first = true;
                 return {*_last, 0};
             }
             auto const expected = *_last + 1;
             // 0.7 of a frame: less than that is a late timestamp.
-            auto const unusual = after(expected) - _usual;
+            auto unusual = after(expected) - _usual;
+            if (std::exchange(_first, false) && unusual <= -period * 7 / 10 && after(expected) >= -_early)
+            {
+                // No timestamp comes early: that of the first frame was late.
+                _usual = after(expected);
+                unusual = 0;
+            }
             auto const lost = (unusual + (unusual < 0 ? -period : period) * 3 / 10) / period;
             auto index = expected + static_cast<std::uint64_t>(lost);
             if (auto const off = after(index); off < -_early || off > period + margin)
             {
                 auto const slipped = indexOf(_early);
-                _usual -= static_cast<std::int64_t>(slipped - index) * period;
+                if (lost <= 0) // else it was a late timestamp, and the source did not slip
+                {
+                    _usual -= static_cast<std::int64_t>(slipped - index) * period;
+                }
                 index = slipped;
             }
             _usual += (after(index) - _usual) / 16; // follows the drift, not the jitter
@@ -76,6 +87,7 @@ namespace mxldl::util
 
     private:
         std::optional<std::uint64_t> _last;
+        bool _first = false; // the last frame was the first one
         std::int64_t _early = 0;
         std::int64_t _usual = 0; // how long after its index a frame starts, on average (ns)
     };

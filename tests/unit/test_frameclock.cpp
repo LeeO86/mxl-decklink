@@ -356,6 +356,50 @@ TEST_CASE("frame clock: a lost frame is noticed with 2 ms of jitter, and when th
     }
 }
 
+TEST_CASE("frame clock: one late timestamp, also the first one, leaves the index right two frames later")
+{
+    for (mxlRational const rate : {mxlRational{50, 1}, mxlRational{25, 1}, mxlRational{60000, 1001}})
+    {
+        auto const period = 1'000'000'000LL * rate.denominator / rate.numerator;
+        for (int const lateFrame : {0, 1, 100})
+        {
+            for (int late = 1; late < 40; ++late) // twentieths of a frame
+            {
+                if (lateFrame == 0 && late >= 20)
+                {
+                    continue; // nothing says yet that it is late: a source with another phase
+                }
+                CAPTURE(rate.numerator);
+                CAPTURE(lateFrame);
+                CAPTURE(late);
+                int wrong = 0;
+                for (int phase = 0; phase < 200; ++phase)
+                {
+                    util::FrameClock clock;
+                    util::FrameClock onTime;
+                    std::minstd_rand random(static_cast<unsigned>(phase + 1));
+                    std::uniform_int_distribution<std::int64_t> jitter(-20'000, 20'000);
+                    // From 0 after an index to 1/20 before the next one, where
+                    // a first frame gets that next one.
+                    auto const start = period * phase * 19 / 20 / 200 + 30'000;
+                    bool off = false;
+                    for (int n = 0; n < 300; ++n)
+                    {
+                        auto const time = ::mxlIndexToTimestamp(&rate, 90'000'000'000ULL + static_cast<std::uint64_t>(n)) + static_cast<std::uint64_t>(start + jitter(random));
+                        auto const right = onTime.next(rate, time).index;
+                        auto const index = clock.next(rate, time + (n == lateFrame ? static_cast<std::uint64_t>(period * late / 20) : 0)).index;
+                        off = off || (n >= lateFrame + 2 && index != right);
+                    }
+                    // A late first frame can get the next index and keep it:
+                    // the others then start at most the margin before theirs.
+                    wrong += off && !(lateFrame == 0 && clock.early() > 0) ? 1 : 0;
+                }
+                CHECK(wrong == 0);
+            }
+        }
+    }
+}
+
 TEST_CASE("one late timestamp costs a picture, but no audio")
 {
     auto const r = run("HD720p50", 0, 5'000'000, 40'000, 10, {.late = {100, 300}});
