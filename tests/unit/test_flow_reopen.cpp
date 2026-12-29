@@ -1955,6 +1955,10 @@ TEST_CASE("audio later than its picture always has sound: in sync as far as the 
         {
             CHECK((behind == 0) == (c.inSync == 1));
         }
+        if (behind != 0) // logged 4 s after the offset is settled
+        {
+            CHECK(waitUntil([&] { return !logs.of("audio_too_late").empty(); }, 10s));
+        }
         CHECK(logs.of("audio_too_late").size() == (behind == 0 ? 0 : 1));
         CHECK(t.rig.played->cutBlocks <= 1);
     }

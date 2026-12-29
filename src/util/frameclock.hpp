@@ -16,6 +16,8 @@ namespace mxldl::util
     /// as its start is not too far from it. The nearest index alone would
     /// jump to and fro for some seconds, by the jitter of the timestamps,
     /// each time the source has moved on by a frame.
+    /// A frame that comes a frame later than this source's frames usually do
+    /// follows a lost one, whose index stays empty.
     class FrameClock
     {
     public:
@@ -28,7 +30,7 @@ namespace mxldl::util
         Step next(mxlRational const& frameRate, std::uint64_t arrivalTai)
         {
             auto const period = 1'000'000'000LL * frameRate.denominator / frameRate.numerator;
-            auto const margin = period / 5; // for the jitter: +-2 ms at 50 frames/s
+            auto const margin = std::max(period / 5, 4'000'000LL); // for a jitter of +-2 ms
             auto const start = arrivalTai - static_cast<std::uint64_t>(period);
             auto const after = [&](std::uint64_t index) { return static_cast<std::int64_t>(start - ::mxlIndexToTimestamp(&frameRate, index)); };
             // The last index that this start is at most `early` before.
@@ -38,17 +40,28 @@ namespace mxldl::util
                 // A source in step with the host's clock starts right at an
                 // index, a little before it or after it.
                 _last = indexOf(period / 20);
-                _early = std::max<std::int64_t>(0, margin - after(*_last));
+                _usual = after(*_last);
+                _early = std::max<std::int64_t>(0, margin - _usual);
                 return {*_last, 0};
             }
             auto const expected = *_last + 1;
-            auto const off = after(expected);
-            _last = off >= -_early && off <= period + margin ? expected : indexOf(_early);
+            // 0.7 of a frame: less than that is a late timestamp.
+            auto const unusual = after(expected) - _usual;
+            auto const lost = (unusual + (unusual < 0 ? -period : period) * 3 / 10) / period;
+            auto index = expected + static_cast<std::uint64_t>(lost);
+            if (auto const off = after(index); off < -_early || off > period + margin)
+            {
+                auto const slipped = indexOf(_early);
+                _usual -= static_cast<std::int64_t>(slipped - index) * period;
+                index = slipped;
+            }
+            _usual += (after(index) - _usual) / 16; // follows the drift, not the jitter
+            _last = index;
             return {*_last, static_cast<std::int64_t>(*_last - expected)};
         }
 
         /// How long before the time of its index a frame may start (ns, at
-        /// most a quarter of a frame). Audio that ends that long before the
+        /// most 0.3 of a frame). Audio that ends that long before the
         /// end of its frame never lies in the future.
         [[nodiscard]] std::int64_t early() const
         {
@@ -64,5 +77,6 @@ namespace mxldl::util
     private:
         std::optional<std::uint64_t> _last;
         std::int64_t _early = 0;
+        std::int64_t _usual = 0; // how long after its index a frame starts, on average (ns)
     };
 }

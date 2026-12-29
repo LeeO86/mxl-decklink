@@ -171,8 +171,10 @@ Each input writes one `video/v210` flow (`video/v210a` with fill and key), one
 `video/smpte291` flow. A picture has the index of the start of its frame, and
 frame F carries the audio samples from F to F + 1. A frame is complete one
 period after its start, so its index is one to two frames behind the clock when
-it is written. That is one frame more than up to 1.0.8, at some starts two: a
-reader that stays close behind the input needs up to two frames more. Outputs write nothing. MXL keeps the history of the
+it is written. For a progressive input that is one frame more than up to 1.0.8,
+at some starts two; for an interlaced one it is the same or one frame (two
+grains) more. A reader that stays close behind the clock needs that much more.
+Outputs write nothing. MXL keeps the history of the
 output domain (`options.json`, `MXL_HISTORY_DURATION_MS`; 200 ms without it) in
 shared memory, which counts towards the memory of this container: about 55 MB
 per input at 1080p50 (10 grains of 5.5 MB), 220 MB at 2160p50; audio is under

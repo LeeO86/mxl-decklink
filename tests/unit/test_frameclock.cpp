@@ -300,6 +300,62 @@ TEST_CASE("frames that the card loses leave their grains empty, and the audio en
     }
 }
 
+TEST_CASE("one frame that the card loses leaves one grain empty, at every phase of the source")
+{
+    for (std::string const modeName : {"HD720p50", "HD1080p25", "HD720p5994", "HD1080i50", "NTSC"})
+    {
+        auto const mode = *config::lookupVideoMode(modeName);
+        auto const period = 1'000'000'000LL * mode.rateDenominator / mode.rateNumerator;
+        for (int phase = 0; phase < 20; ++phase)
+        {
+            bool const later = phase % 2 == 1;
+            CAPTURE(modeName);
+            CAPTURE(phase); // the start of the frames, in twentieths of a frame after an index
+            auto const r = run(modeName, 0, period * (phase - 10) / 20, 40'000, 4, {.lost = {40}, .audioComesLater = later});
+            CHECK(r.lost == 0);
+            CHECK(r.empty == 1);
+            CHECK(r.slips("skipped") == 1);
+            CHECK(r.slips("dropped") == 0);
+            CHECK(r.audioAtEnd <= 4); // the cadence of 29.97 and 59.94
+        }
+    }
+}
+
+TEST_CASE("frame clock: a lost frame is noticed with 2 ms of jitter, and when the timestamp before it was late")
+{
+    for (mxlRational const rate : {mxlRational{50, 1}, mxlRational{25, 1}, mxlRational{60000, 1001}})
+    {
+        auto const period = 1'000'000'000LL * rate.denominator / rate.numerator;
+        for (std::int64_t const lateNs : {std::int64_t{0}, std::int64_t{period / 2}})
+        {
+            CAPTURE(rate.numerator);
+            CAPTURE(lateNs);
+            int wrong = 0;
+            for (int phase = 0; phase < 400; ++phase)
+            {
+                util::FrameClock clock;
+                std::minstd_rand random(static_cast<unsigned>(phase + 1));
+                std::uniform_int_distribution<std::int64_t> jitter(-2'000'000, 2'000'000);
+                std::uint64_t before = 0;
+                std::uint64_t after = 0;
+                for (int n = 0; n < 200; ++n)
+                {
+                    if (n == 100)
+                    {
+                        continue; // lost
+                    }
+                    auto const time = ::mxlIndexToTimestamp(&rate, 90'000'000'000ULL + static_cast<std::uint64_t>(n)) + static_cast<std::uint64_t>(period * phase / 400 + jitter(random));
+                    auto const index = clock.next(rate, time + (n == 99 ? static_cast<std::uint64_t>(lateNs) : 0)).index;
+                    before = n == 98 ? index : before;
+                    after = n == 110 ? index : after;
+                }
+                wrong += after - before == 12 ? 0 : 1;
+            }
+            CHECK(wrong == 0);
+        }
+    }
+}
+
 TEST_CASE("one late timestamp costs a picture, but no audio")
 {
     auto const r = run("HD720p50", 0, 5'000'000, 40'000, 10, {.late = {100, 300}});
@@ -320,14 +376,17 @@ TEST_CASE("a slip at a frame without an audio packet moves the audio too")
 
 TEST_CASE("frame clock: at every phase of the start, with 20 us or 2 ms of jitter, only the drift makes a slip")
 {
-    // 50 frames/s, 60 min: 20 ms at 5.6 ppm (1 frame), 137 ms at 38 ppm (6.8 frames).
-    mxlRational const rate{50, 1};
+    // 60 min: 20 ms of drift at 5.6 ppm, 137 ms at 38 ppm.
+    for (mxlRational const rate : {mxlRational{50, 1}, mxlRational{60000, 1001}})
+    {
+    auto const period = 1e9 * rate.denominator / rate.numerator;
     int const frames = 3600 * 50;
     for (double const ppm : {5.6, -5.6, 38.0, -38.0, 0.0})
     {
         for (std::int64_t const jitterNs : {20'000, 2'000'000})
         {
             CAPTURE(ppm);
+            CAPTURE(rate.numerator);
             CAPTURE(jitterNs);
             int back = 0; // slips against the drift
             int most = 0;
@@ -337,11 +396,11 @@ TEST_CASE("frame clock: at every phase of the start, with 20 us or 2 ms of jitte
                 util::FrameClock clock;
                 std::minstd_rand random(static_cast<unsigned>(phase + 1));
                 std::uniform_int_distribution<std::int64_t> jitter(-jitterNs, jitterNs);
-                auto const start = ::mxlIndexToTimestamp(&rate, 90'000'000'000ULL) + static_cast<std::uint64_t>(phase * 250'000);
+                auto const start = ::mxlIndexToTimestamp(&rate, 90'000'000'000ULL) + static_cast<std::uint64_t>(std::llround(phase * period / 80));
                 int slips = 0;
                 for (int n = 0; n < frames; ++n)
                 {
-                    auto const arrival = start + static_cast<std::uint64_t>(std::llround(n * 20e6 / (1 + ppm / 1e6)) + jitter(random));
+                    auto const arrival = start + static_cast<std::uint64_t>(std::llround(n * period / (1 + ppm / 1e6)) + jitter(random));
                     auto const step = clock.next(rate, arrival);
                     back += step.slip != 0 && (ppm == 0 || (step.slip > 0) != (ppm < 0)) ? 1 : 0;
                     slips += static_cast<int>(std::abs(step.slip));
@@ -350,9 +409,10 @@ TEST_CASE("frame clock: at every phase of the start, with 20 us or 2 ms of jitte
                 most = std::max(most, slips);
             }
             CHECK(back == 0);
-            CHECK(most <= static_cast<int>(std::ceil(std::abs(ppm) * 3600e-6 / 20e-3)));
+            CHECK(most <= static_cast<int>(std::ceil(std::abs(ppm) * frames / 1e6)));
             CHECK(ahead <= 0);
         }
+    }
     }
 }
 
