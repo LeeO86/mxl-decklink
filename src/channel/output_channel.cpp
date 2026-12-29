@@ -185,7 +185,8 @@ namespace mxldl::channel
     {
         auto const prev = _status.state.exchange(s);
         _stateGauge->set(static_cast<double>(static_cast<int>(s)));
-        if (prev != s)
+        bool const retrying = s == State::Init || s == State::Failed;
+        if (prev != s && !(_quietRetry && retrying))
         {
             log::info("channel_state_changed",
                 {
@@ -241,6 +242,7 @@ namespace mxldl::channel
     void OutputChannel::supervisorLoop()
     {
         std::size_t attempt = 0;
+        std::uint64_t lastRetryLogNs = 0;
         while (_running.load())
         {
             if (!_cfg.videoMxlActive)
@@ -265,9 +267,16 @@ namespace mxldl::channel
                     _reconnectTotal->inc();
                     _status.reconnects.fetch_add(1);
                 }
+                // Looked for every second, logged once a minute after the first tries.
+                _quietRetry = attempt >= 3 && _sourceUnavailable && steadyNowNs() - lastRetryLogNs < 60'000'000'000ULL;
+                if (!_quietRetry)
+                {
+                    lastRetryLogNs = steadyNowNs();
+                }
                 if (bringUp())
                 {
                     attempt = 0;
+                    _quietRetry = false;
                 }
                 else
                 {
@@ -279,12 +288,15 @@ namespace mxldl::channel
                         // enough to play within 3 s of its return.
                         waitMs = std::min(waitMs, kSourceRetryMaxMs);
                     }
-                    log::warn("channel_bringup_failed",
-                        {
-                            {"channel_index", _cfg.index},
-                            {"channel_label", _cfg.label},
-                            {"retry_in_ms", waitMs},
-                        });
+                    if (!_quietRetry)
+                    {
+                        log::warn("channel_bringup_failed",
+                            {
+                                {"channel_index", _cfg.index},
+                                {"channel_label", _cfg.label},
+                                {"retry_in_ms", waitMs},
+                            });
+                    }
                     for (std::uint64_t waited = 0; waited < waitMs && _running.load(); waited += 50)
                     {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -427,14 +439,17 @@ namespace mxldl::channel
             _videoConfig = _videoReader->configInfo();
             if (auto const details = formatMismatch())
             {
-                log::error("output_format_mismatch",
-                    {
-                        {"channel_index", _cfg.index},
-                        {"channel_label", _cfg.label},
-                        {"video_mode", _mode.name},
-                        {"flow_id", _cfg.videoFlowId.toString()},
-                        {"details", *details},
-                    });
+                if (!_quietRetry)
+                {
+                    log::error("output_format_mismatch",
+                        {
+                            {"channel_index", _cfg.index},
+                            {"channel_label", _cfg.label},
+                            {"video_mode", _mode.name},
+                            {"flow_id", _cfg.videoFlowId.toString()},
+                            {"details", *details},
+                        });
+                }
                 tearDownStreaming();
                 return false;
             }
@@ -475,8 +490,11 @@ namespace mxldl::channel
             // output on and off at every try.
             if (!waitForShowableGrain())
             {
-                log::warn("source_has_no_valid_grain",
-                    {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"flow_id", _cfg.videoFlowId.toString()}});
+                if (!_quietRetry)
+                {
+                    log::warn("source_has_no_valid_grain",
+                        {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"flow_id", _cfg.videoFlowId.toString()}});
+                }
                 tearDownStreaming();
                 return false;
             }
@@ -782,7 +800,10 @@ namespace mxldl::channel
         }
         catch (std::exception const& e)
         {
-            log::warn("output_channel_bringup_exception", {{"channel_index", _cfg.index}, {"details", e.what()}});
+            if (!_quietRetry || !_sourceUnavailable)
+            {
+                log::warn("output_channel_bringup_exception", {{"channel_index", _cfg.index}, {"details", e.what()}});
+            }
             tearDownStreaming();
             return false;
         }

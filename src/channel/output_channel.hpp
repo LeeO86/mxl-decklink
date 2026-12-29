@@ -241,6 +241,7 @@ namespace mxldl::channel
         std::atomic<bool> _reopenRequested{false};
         ReopenSchedule _reopen; // supervisor thread only
         bool _sourceUnavailable = false; // the last bring-up failed because of the source; supervisor thread only
+        bool _quietRetry = false; // this try for a source that is still missing is not logged; supervisor thread only
         bool _reopenDegraded = false; // supervisor thread only
         std::map<std::uint64_t, std::uint64_t> _reopenedFiles; // inode, steady ns of the last re-open; supervisor thread only
 
