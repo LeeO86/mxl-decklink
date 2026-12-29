@@ -151,6 +151,8 @@ domain: an output's video can come from one function and its audio from
 another. `master_enable` starts and stops that
 leg's MXL writer or reader and is stored in the config file when the
 environment does not already pin `CHx_MXL_ACTIVE` / `CHx_AFn_MXL_ACTIVE`.
+A sender that is off has no flow on the disk; the capture and the other flows
+of the input go on. `null` and `auto` mean the own domain and flow id.
 
 **Restart.** With `NMOS_RESUME_CONNECTIONS=true` (default) every applied
 activation is saved to `state/connections.json` next to the config file
@@ -178,10 +180,12 @@ with new ids; receivers of the old flow must be connected again. Any other
 setting of the format (`CHx_VIDEO_MODE`, `CHx_AFn_CHANNEL_COUNT`) keeps the ids
 of the configuration: set a new flow id together with it.
 
-State files: `mxl-decklink.json` and `state/connections.json` in `CONFIG_DIR`.
+State files: `mxl-decklink.json` and `state/connections.json` in `CONFIG_DIR`
+(or `STATE_DIR`, its second name).
 
 Sender and receiver labels are `<CHx_LABEL> Video`, `<CHx_LABEL> Audio` and
-`<CHx_LABEL> Data`. Planned connections use them, so keep `CHx_LABEL` stable.
+`<CHx_LABEL> Data`. Planned connections use them, so keep `CHx_LABEL` stable
+and give each channel its own (the log and the dashboard warn otherwise).
 
 ### Exit codes
 
@@ -216,7 +220,7 @@ CI publishes the container to GitHub Container Registry
 
 | Tag | Meaning |
 |---|---|
-| `1.2.3`, `1.2`, `1` | releases (git tags `v*.*.*`) |
+| `1.2.3` | releases (git tags `v*.*.*`) |
 | `nightly-dev` | latest build from `main` |
 | `git-<sha>` | every published build, for pinning |
 
@@ -399,4 +403,6 @@ Host: Ubuntu 24.04, kernel 6.8, Desktop Video 16.1 (API 16.1, `hostmount`), 2× 
 MIT for this project's code (see [`LICENSE`](LICENSE)). Vendored components:
 `third_party/decklink/` under the Blackmagic Design license headers contained
 in those files; `third_party/doctest/doctest.h` under MIT. MXL itself is
-Apache-2.0.
+Apache-2.0. [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) lists
+everything the image ships, with the programs of its Ubuntu base; the texts are
+in the image below `/usr/share/doc`.

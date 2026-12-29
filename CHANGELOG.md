@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+Changes to know before the update:
+
+- **A switched-off NMOS sender stops only its own MXL writing.** `master_enable` false on a sender (an SDI input's video, one of its audio flows or its ANC) restarted the whole input: the capture, the signal state and the other flows of the channel stopped for a moment. Now only this flow is released and goes from the disk; the capture, the metrics, `/readyz` and the other flows go on, and SDI outputs are never touched. Switched on again, the same flow id is there within a second (up to 5 s more during a format change). Receivers of the flow open it again by themselves. A sender with another flow id than before still restarts its input. The dashboard shows "off by NMOS", `/api/status` and `/statusz` have `sender_enabled` (and `anc_sender_enabled`), the log has `sender_enabled` / `sender_disabled` with the client's address.
+- A sender that is switched off stays off after the update and after a downgrade to 1.0.8: both read the same `state/connections.json`. After a downgrade a switch restarts the input again.
+- **`STATE_DIR` is read as second name of `CONFIG_DIR`, `MXL_HISTORY_DURATION_NS` as second name of `MXL_HISTORY_DURATION_MS`.** Both were ignored before: a value that is set already now works. A start that worked before ends with exit code 78 when both names are set and differ, or when `MXL_HISTORY_DURATION_NS` is not a whole number from 1000000 to 60000000000. An empty value counts as not set. 1.0.8 does not start with a configuration file that contains `MXL_HISTORY_DURATION_NS`; remove it before a downgrade.
+- **`/livez` answers 503 when a thread that must run did not move for 10 s**, with its name in the reply and in the log (`media_thread_stalled`): the housekeeping, the supervisor of a channel, a card callback that does not return. Never for a missing signal, source, registry or controller, and not while a channel starts or stops. Before, only the housekeeping counted (5 s).
+- **The image tags `X.Y` and `X` are no longer published**, only `X.Y.Z`. The old ones stay where they are; name the full version.
+
+Other changes:
+
+- Yes/no settings are read in any case (`True`, `ON`). Before, these ended the start with exit code 78.
+- `null` for `mxl_domain_id` or `mxl_flow_id` of a sender, and for `mxl_domain_id` of a receiver, is accepted like `auto`; `/active` shows the value in use.
+- A switch that a controller scheduled for later is no longer lost when the channel is changed in the web UI before.
+- A `domain_def.json` with its id in capital letters is the same domain.
+- Two channels with the same label: warning in the log (`channel_label_duplicate`) and on the dashboard.
+- New metrics: `mxl_decklink_sender_enabled{sender}` (`video`, `audio0`, ..., `anc`) and `mxl_decklink_input_missing_samples_total{input}`, the samples per channel that an output played as silence or skipped because its audio flow did not have them in time. `mxl_decklink_active_video_flow_id` of a switched-off sender is 0.
+- The image has a list of everything it ships and the licence texts below `/usr/share/doc`; the list is also `THIRD_PARTY_LICENSES.md`.
+- Releases: an image is built from a tag only after all unit and integration tests of that commit. The check for an existing image stops the release on any other answer than "not found".
+
 - **The start no longer fails with exit code 75 (`port_bind_failed`) when the NMOS ports open a moment later.** The start checked the ports once, right after the servers were started; when their threads were a little slower (seen on a busy host), the process ended although nothing was wrong. It now waits up to 5 s for them.
 - **A used NMOS port ends the start with exit code 75.** When another process had `NMOS_PORT` or `NMOS_PORT` + 1, the process ran on without NMOS and without an error.
 - **A change in the web UI no longer cuts other outputs.** Every saved change, for example the label of an input, took the outputs that were routed over IS-05 to another function's domain back to this function's own domain (state `failed`, no picture), and flow ids set by the environment replaced the routed ones. A change now keeps every route that it does not touch.

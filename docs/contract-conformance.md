@@ -2,7 +2,7 @@
 
 How mxl-decklink meets the contract for MXL media functions. Status: met, gap, or not applicable. § means `SPECIFICATION.md`. "Tested with the image" means by hand with the container image and the mock card, not in CI. Nothing here was tested with a real DeckLink card. A SHOULD that is not met is a gap too, with "SHOULD" in the text.
 
-104 met, 26 gaps, 59 not applicable.
+108 met, 22 gaps, 59 not applicable.
 
 | Id | Status | Evidence |
 | --- | --- | --- |
@@ -15,7 +15,7 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | CFG-3 | met | Unknown environment variables are ignored. Only names of removed settings are refused (§4.4, §7.1). |
 | CFG-4 | met | Exit 78 with the name of the setting. Tested with the image. |
 | CFG-5 | gap | §4 has name, default and meaning. Whether a change needs a restart is described by group (§7.5.3), not per setting. |
-| CFG-6 | gap | `MXL_HISTORY_DURATION_NS` is not read, only the older `MXL_HISTORY_DURATION_MS`. `STATE_DIR` is for new functions; here it is `CONFIG_DIR`. |
+| CFG-6 | met | `MXL_HISTORY_DURATION_NS` and `STATE_DIR` are read, the older `MXL_HISTORY_DURATION_MS` and `CONFIG_DIR` stay. Both names set and different: exit 78. |
 | CFG-7 | not applicable | There are no secrets. |
 | CFG-8 | met | Nothing is fetched at start, and no proxy is used. |
 | CFG-9 | met | The environment wins over `mxl-decklink.json`. `connections.json` holds routes only. |
@@ -27,11 +27,11 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | MXL-6 | met | No `hostIPC` in `deploy/`; tested in containers with their own IPC namespace. |
 | MXL-7 | met | `video/v210`, `video/v210a`, `audio/float32`, `video/smpte291`. |
 | MXL-8 | gap | A format change seen on an `auto` input gives new flow ids (§3.8, README). When the user changes `CHx_VIDEO_MODE` and leaves the flow id, the new format has the old id. |
-| MXL-9 | met | `MXL_HISTORY_DURATION_MS`, 200 ms without it (the name: see CFG-6). |
+| MXL-9 | met | `MXL_HISTORY_DURATION_MS`, 200 ms without it (or `MXL_HISTORY_DURATION_NS`). |
 | MXL-10 | met | README "What an instance writes and needs". |
 | MXL-11 | met | The hint is at least the samples of one frame, the size of a commit (`src/channel/input_channel.cpp`). Video commits whole grains. |
 | MXL-12 | gap | `tests/unit/test_flow_reopen.cpp`: the new picture and the new sound within 3 s. 12 cases with containers, see the pull request. During a gap the last frame is held (the SDI output must not stop) and the channel is `degraded`; there is no time limit for the hold, so a frozen picture can stay (open decision). |
-| MXL-13 | gap | Video: `mxl_decklink_frames_repeated_total{reason}`. Audio stalls are counted (`mxl_decklink_source_stalls_total`), single late or missing audio blocks are not. |
+| MXL-13 | met | Video: `mxl_decklink_frames_repeated_total{reason}`. Audio: `mxl_decklink_input_missing_samples_total{input}`, stalls in `mxl_decklink_source_stalls_total`. |
 | MXL-14 | met | `CHx_READ_OFFSET_GRAINS`. |
 | MXL-15 | met | Commit in `docker/Dockerfile` and `.github/workflows/ci.yaml`. |
 | MXL-16 | not applicable | A rule for the whole installation; the commit is in the label `io.dmf.mxl.revision`. |
@@ -51,7 +51,7 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | NMOS-7 | met | On node and device. Tested with the image and a registry. |
 | NMOS-8 | met | `<group>:Video`, `:Audio`, `:Data`. |
 | NMOS-9 | met | README "What an instance writes and needs". |
-| NMOS-10 | gap | Two audio flows of one channel have the same label and the same group hint (`<label> Audio`). Equal `CHx_LABEL` values are not refused. |
+| NMOS-10 | gap | Two audio flows of one channel have the same label and the same group hint (`<label> Audio`). Equal `CHx_LABEL` values are not refused, only warned about. |
 | NMOS-11 | gap | A label change in the web UI is in IS-04 at once. SHOULD: the web UI does not warn that planned connections use the label. |
 | NMOS-12 | met | `CHx_DIRECTION`, `CHx_VIDEO_MODE`, `CHx_AFn_CHANNEL_COUNT`. |
 | NMOS-13 | met | §4.1. |
@@ -77,7 +77,7 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | NET-6 | not applicable | There are no internal listeners. |
 | NET-7 | gap | One HTML file without external content, no other ports. SHOULD: the API is called with absolute paths, so it does not work under a sub-path. |
 | NET-8 | not applicable | There are no uploads. |
-| HLT-1 | met | Only the heartbeat of the process counts (§7.1). |
+| HLT-1 | met | §7.1: housekeeping, channel supervisors and card callbacks, 10 s; `tests/unit/test_senders.cpp`. |
 | HLT-2 | gap | `/readyz` is 200 when `MXL_HEALTH_MIN_HEALTHY_CHANNELS` channels are set up (default 1; an output always counts), so flows of other inputs can still be missing. |
 | HLT-3 | met | `tests/integration/smoke.sh`: 200 without an SDI signal. |
 | HLT-4 | gap | The web port is fine with 1200 connections that send nothing. The same on `NMOS_PORT` takes `/livez` away until they close: nmos-cpp has no connection limit. |
@@ -119,7 +119,7 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | OBS-5 | met | `mxl_decklink_info{version,mxl_version,backend}`. |
 | OBS-6 | met | `mxl_decklink_timing_trusted`. |
 | OBS-7 | met | `mxl_decklink_realtime_active`. |
-| OBS-8 | gap | Late, dropped and repeated frames per channel and cause. Single audio blocks are not counted (MXL-13). |
+| OBS-8 | met | Late, dropped and repeated frames per channel and cause; missing audio samples per input. |
 | OBS-9 | met | `/metrics` is made from counters in memory, on the web thread. |
 | OBS-10 | met | JSON lines with a level; repeated media errors at most once a second (§2.4). |
 | OBS-11 | met | `tests/unit/test_metrics.cpp`. |
@@ -175,12 +175,12 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | CLS-4 | met | See NMOS-3 and NMOS-4; labels are settings. |
 | CLS-5 | met | §3.5: hardware reference clock calibrated against TAI, or the host's TAI clock. |
 | CLS-6 | not applicable | Not a replication agent. |
-| REL-1 | met | Tags `X.Y.Z` are never pushed twice (`.github/workflows/container.yaml`, from the next release on). `X.Y`, `X` and `nightly-dev` move. |
+| REL-1 | met | Tags `X.Y.Z` are never pushed twice (`.github/workflows/container.yaml`). `X.Y` and `X` are not published; `nightly-dev` moves. |
 | REL-2 | met | `CHANGELOG.md`. |
 | REL-3 | met | `docker/Dockerfile`, `.github/workflows/container.yaml`; `.version` has the number from the next release on. |
-| REL-4 | met | The image build runs the unit tests; the integration tests run on every pull request and on `main`. |
+| REL-4 | met | The integration tests run on every pull request, on `main`, and again before the image of a tag is built. The image build runs the unit tests. |
 | REL-5 | met | `tests/integration/platform-lifecycle.sh`; the same ids after a restart in `tests/integration/nmos-smoke.sh`. |
-| REL-6 | gap | All there except a list of the licences of the libraries in the image (nmos-cpp, C++ REST SDK, Boost, OpenSSL, Avahi). |
+| REL-6 | met | List and texts are written by `docker/licenses.sh` while the image is built. |
 | REL-7 | met | Examples use documentation addresses. The history of the repository is not rewritten. |
 | REL-8 | gap | The release has tag, image digest and notes. MXL commit, rollback and hardware tests are not listed for every release. |
 | REL-9 | met | In `CHANGELOG.md`. |
