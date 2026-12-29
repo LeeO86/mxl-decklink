@@ -10,6 +10,11 @@
 //   MOCK_SIGNAL_LOSS_DURATION_FRAMES how long the outage lasts (default 50)
 //   MOCK_FORMAT_CHANGE_AFTER_FRAMES  frames until a format change to
 //                                    MOCK_FORMAT_CHANGE_MODE (default HD720p50)
+//   MOCK_SOURCE_PPB                  how much faster (or slower: negative) than
+//                                    CLOCK_TAI the captured source runs, 1e-9
+//   MOCK_SOURCE_PHASE_US             how long after a grain's time its frames
+//                                    come at first
+//   MOCK_TIMESTAMP_JITTER_US         largest error of a capture timestamp, +-
 //   MOCK_PLAYBACK_FRAME_FILE         playback writes every 25th scheduled
 //                                    frame's bytes to this file (replaced
 //                                    atomically), so a lab run can check
@@ -25,6 +30,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -47,6 +53,9 @@ namespace mxldl::dl
             std::int64_t formatChangeAfterFrames = -1;
             std::string formatChangeMode = "HD720p50";
             std::string playbackFrameFile;
+            std::int64_t sourcePpb = 0;
+            std::int64_t sourcePhaseUs = 0;
+            std::int64_t timestampJitterUs = 0;
         };
 
         MockOptions readOptions(config::EnvReader const& env)
@@ -68,6 +77,9 @@ namespace mxldl::dl
             {
                 opt.formatChangeMode = *v;
             }
+            opt.sourcePpb = readInt("MOCK_SOURCE_PPB", 0);
+            opt.sourcePhaseUs = readInt("MOCK_SOURCE_PHASE_US", 0);
+            opt.timestampJitterUs = readInt("MOCK_TIMESTAMP_JITTER_US", 0);
             if (auto const v = env("MOCK_PLAYBACK_FRAME_FILE"); v && !v->empty())
             {
                 opt.playbackFrameFile = *v;
@@ -263,6 +275,9 @@ namespace mxldl::dl
             {
                 util::setThreadName("mock-capture");
                 std::uint64_t frameCounter = 0;
+                std::uint64_t sourceEdge = 0;
+                std::minstd_rand random; // the same jitter in every run
+                std::uniform_int_distribution<std::int64_t> jitter(-_options.timestampJitterUs * 1000, _options.timestampJitterUs * 1000);
                 std::vector<std::uint8_t> videoFrame;
                 std::vector<std::int32_t> audio32;
                 std::vector<std::int16_t> audio16;
@@ -282,8 +297,15 @@ namespace mxldl::dl
                     std::uint64_t const frameDurNs =
                         static_cast<std::uint64_t>(1'000'000'000ULL * mode.rateDenominator / static_cast<std::uint64_t>(mode.rateNumerator));
                     std::uint64_t const now = util::taiNowNs();
-                    std::uint64_t const nextEdge = (now / frameDurNs + 1) * frameDurNs;
-                    std::uint64_t const sleepNs = nextEdge - now;
+                    std::uint64_t nextEdge = (now / frameDurNs + 1) * frameDurNs;
+                    if (_options.sourcePpb != 0)
+                    {
+                        // A source with its own clock, from the grid on.
+                        auto const step = static_cast<std::int64_t>(frameDurNs) - static_cast<std::int64_t>(frameDurNs) * _options.sourcePpb / 1'000'000'000;
+                        sourceEdge = sourceEdge == 0 ? nextEdge + static_cast<std::uint64_t>(_options.sourcePhaseUs * 1000) : sourceEdge + static_cast<std::uint64_t>(step);
+                        nextEdge = sourceEdge;
+                    }
+                    std::uint64_t const sleepNs = nextEdge > now ? nextEdge - now : 0;
                     std::this_thread::sleep_for(std::chrono::nanoseconds(sleepNs));
                     if (!_running.load())
                     {
@@ -326,7 +348,7 @@ namespace mxldl::dl
                     view.rowBytes = rowBytes;
                     view.hasNoInputSource = signalLost;
                     view.hasHardwareTimestamp = true;
-                    view.hardwareTimestampNs = nextEdge - kHardwareClockOffsetNs;
+                    view.hardwareTimestampNs = nextEdge - kHardwareClockOffsetNs + static_cast<std::uint64_t>(jitter(random));
 
                     if (!signalLost)
                     {

@@ -22,6 +22,7 @@
 #include "mxlbridge/domain.hpp"
 #include "mxlbridge/videowriter.hpp"
 #include "ops/metrics.hpp"
+#include "util/frameclock.hpp"
 #include "util/heartbeat.hpp"
 #include "util/taiclock.hpp"
 
@@ -92,6 +93,7 @@ namespace mxldl::channel
         bool bringUp();
         void tearDownStreaming();
         void handleFrame(dl::VideoFrameView const& video, dl::AudioPacketView const* audio);
+        void skipAudio(mxlRational const& frameRate, util::FrameClock::Step const& step);
         void handleFormatChange(dl::FormatChange const& fc);
         void performFormatChange();
         std::uint64_t frameTimestampTai(dl::VideoFrameView const& video);
@@ -149,6 +151,13 @@ namespace mxldl::channel
         config::VideoMode _currentMode{};
         util::HardwareClockCalibrator _hwCalibrator;
         std::atomic<bool> _useHardwareTimestamps{false};
+
+        // Index of the frames (§3.5); capture callback only.
+        util::FrameClock _frameClock;
+        /// False: the next frame starts a new count, of its audio too.
+        std::atomic<bool> _timelineValid{false};
+        ops::Counter* _slipsDropped = nullptr;
+        ops::Counter* _slipsSkipped = nullptr;
 
         // Audio index continuity (§3.4).
         std::uint64_t _nextAudioEndIndex = 0;

@@ -27,6 +27,10 @@ namespace mxldl::channel
             return kBackoffMs[attempt < n ? attempt : n - 1];
         }
 
+        // 100 ms, in samples: the largest gap filled with silence, and the
+        // largest drift of the audio against TAI.
+        constexpr std::uint64_t kMaxAudioGap = 4800;
+
         // §3.8: grace period so readers can consume the last valid grain.
         constexpr auto kFormatChangeGrace = std::chrono::seconds(5);
 
@@ -74,6 +78,14 @@ namespace mxldl::channel
         _callbackDuration =
             &metrics.histogram("mxl_decklink_callback_duration_seconds", "DeckLink callback duration", ops::Registry::latencyBuckets(), labels);
 
+        auto const slips = [&](std::string const& kind) {
+            auto slipLabels = labels;
+            slipLabels.emplace_back("kind", kind);
+            return &metrics.counter("mxl_decklink_input_frame_slips_total",
+                "Times the frame count moved against the host clock: a frame dropped or grains skipped", slipLabels);
+        };
+        _slipsDropped = slips("dropped");
+        _slipsSkipped = slips("skipped");
         auto const senderGauge = [&](std::string const& sender) {
             auto senderLabels = labels;
             senderLabels.emplace_back("sender", sender);
@@ -301,6 +313,7 @@ namespace mxldl::channel
                 }
             }
 
+            _timelineValid.store(false);
             if (auto const err = _capture->start())
             {
                 log::error("capture_start_failed", {{"channel_index", _cfg.index}, {"details", *err}});
@@ -310,7 +323,6 @@ namespace mxldl::channel
                 return false;
             }
 
-            _audioIndexValid = false;
             _streamingUp.store(true);
             _status.flowsReady.store(true);
             setState(State::Healthy);
@@ -568,7 +580,7 @@ namespace mxldl::channel
         if (_signalLossSinceTai.exchange(0) != 0)
         {
             log::info("signal_restored", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}});
-            _audioIndexValid = false;
+            _timelineValid.store(false);
         }
         _status.signalLocked.store(true);
         if (_status.state.load() == State::Degraded)
@@ -587,23 +599,42 @@ namespace mxldl::channel
         // Interlaced (util/interlace.hpp): frame k from the frame's start
         // time at the frame rate (the frame arrives one frame period after it
         // started); its first field goes to grain 2k, the second to 2k + 1.
-        // Progressive: the grain of the arrival time, as before.
+        // Progressive: the grain of the arrival time.
         bool const fields = _currentMode.interlaced;
         mxlRational const frameRate{_currentMode.rateNumerator, _currentMode.rateDenominator};
-        std::uint64_t grainIndex = 0; // interlaced: the first field's grain
-        if (fields)
+        if (!_timelineValid.exchange(true))
         {
-            grainIndex = util::firstFieldGrainIndex(frameRate, tai);
+            _frameClock.reset();
+            _audioIndexValid = false;
         }
-        else
+        auto const step = _frameClock.next(frameRate, fields ? util::interlacedFrameStart(frameRate, tai) : tai);
+        if (step.slip != 0)
         {
-            mxlRational rate = frameRate;
-            if (_videoWriter)
-            {
-                rate = _videoWriter->grainRate();
-            }
-            grainIndex = ::mxlTimestampToIndex(&rate, tai);
+            (step.slip > 0 ? _slipsSkipped : _slipsDropped)->inc();
+            log::warn("input_frame_slip",
+                {
+                    {"channel_index", _cfg.index},
+                    {"channel_label", _cfg.label},
+                    {"frames", step.slip},
+                    {"details", step.slip > 0 ? "the source is slower than the host clock, or frames were lost: grains skipped"
+                                              : "the source is faster than the host clock: a frame was dropped"},
+                });
         }
+        if (step.slip == -1)
+        {
+            // The last index again: its grain stays, this frame goes, with its
+            // audio and ANC, so they stay with their picture.
+            _framesTotal->inc();
+            _status.framesTotal.fetch_add(1);
+            _framesDropped->inc();
+            _status.framesDropped.fetch_add(1);
+            return;
+        }
+        if (step.slip < 0)
+        {
+            _audioIndexValid = false; // the clock was set back
+        }
+        std::uint64_t const grainIndex = fields ? 2 * step.index : step.index; // interlaced: the first field's grain
 
         if (!_videoWriter)
         {
@@ -676,11 +707,15 @@ namespace mxldl::channel
             }
             else
             {
+                if (step.slip > 0)
+                {
+                    skipAudio(frameRate, step);
+                }
                 _nextAudioEndIndex += audio->sampleFrames;
                 // Resync when drift against the TAI grid exceeds 100 ms
                 // (§3.4: no rate compensation, but discontinuities must heal).
                 auto const drift = _nextAudioEndIndex > nowEnd ? _nextAudioEndIndex - nowEnd : nowEnd - _nextAudioEndIndex;
-                if (drift > 4800)
+                if (drift > kMaxAudioGap)
                 {
                     log::warn("audio_index_resync",
                         {
@@ -741,6 +776,28 @@ namespace mxldl::channel
         }
 
         _callbackDuration->observe(static_cast<double>(util::taiNowNs() - callbackStart) / 1e9);
+    }
+
+    void InputChannel::skipAudio(mxlRational const& frameRate, util::FrameClock::Step const& step)
+    {
+        // The audio moves on with its picture; silence, not what the ring
+        // still holds of the last round.
+        auto const samples = util::audioSampleIndexOfFrame(frameRate, step.index) -
+                             util::audioSampleIndexOfFrame(frameRate, step.index - static_cast<std::uint64_t>(step.slip));
+        _nextAudioEndIndex += samples;
+        if (samples > kMaxAudioGap)
+        {
+            return;
+        }
+        auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
+        std::vector<std::int32_t> const silence(samples * deckChannels, 0);
+        for (auto& afw : _audioFlows)
+        {
+            if (afw.writer)
+            {
+                (void)afw.writer->writeSamples(_nextAudioEndIndex, silence.data(), samples, deckChannels, afw.cfg.deckLinkChannels, config::AudioSampleType::Int32);
+            }
+        }
     }
 
     void InputChannel::handleFormatChange(dl::FormatChange const& fc)
@@ -817,7 +874,7 @@ namespace mxldl::channel
             return;
         }
 
-        _audioIndexValid = false;
+        _timelineValid.store(false);
         _status.setActiveVideoFlowId(newVideoId.toString());
 
         if (_runtimeFlows)
