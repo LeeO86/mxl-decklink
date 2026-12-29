@@ -149,6 +149,10 @@ namespace mxldl::config
         bool operator==(ChannelConfig const&) const = default;
     };
 
+    /// Name of an audio flow in the channel's labels and group hints: "Audio",
+    /// from the second flow on with its number ("Audio 2").
+    std::string audioRole(ChannelConfig const& channel, int audioFlowIndex);
+
     struct Config
     {
         // Card selection (§4.1) — exactly one of the three is set.

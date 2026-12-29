@@ -422,7 +422,7 @@ namespace mxldl::channel
         ap.id = flow.flowId;
         ap.label = afCfg.label.empty() ? _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-audio" + std::to_string(afCfg.index + 1) : afCfg.label;
         ap.description = "mxl-decklink input channel " + std::to_string(_cfg.index) + " audio flow " + std::to_string(afCfg.index);
-        ap.groupHint = _cfg.groupHint + ":Audio";
+        ap.groupHint = _cfg.groupHint + ":" + config::audioRole(_cfg, afCfg.index);
         ap.sourceId = _cfg.sourceId;
         ap.deviceId = _cfg.deviceId;
         ap.channelCount = static_cast<std::uint32_t>(afCfg.channelCount);
