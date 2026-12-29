@@ -909,11 +909,11 @@ TEST_CASE("a source that was missing for 9 s plays within 3 s of its return")
     out.start();
     std::this_thread::sleep_for(9s);
     CHECK(rig.played->frameCount() == 0);
-    // Tried every second, but logged only at first and then once a minute.
+    // Tried every second, but logged once, and again after a minute.
     CHECK(out.status().reconnects.load() >= 6);
-    CHECK(logs.of("output_channel_bringup_exception").size() == 3);
-    CHECK(logs.of("channel_bringup_failed").size() == 3);
-    CHECK(logs.of("channel_state_changed").size() <= 6);
+    CHECK(logs.of("output_channel_bringup_exception").size() == 1);
+    CHECK(logs.of("channel_bringup_failed").size() == 1);
+    CHECK(logs.of("channel_state_changed").size() <= 2);
     auto const source = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
     CHECK(waitUntil([&] { return rig.played->countSince(0, kGen1) >= 10; }, 3s));
     CHECK(out.status().state.load() == channel::State::Healthy);

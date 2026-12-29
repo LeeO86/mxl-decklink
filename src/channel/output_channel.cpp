@@ -129,7 +129,6 @@ namespace mxldl::channel
         , _subDevice(subDevice)
         , _domain(domain)
         , _cardIdLabel(std::move(cardIdLabel))
-        , _heartbeat("output channel " + std::to_string(chCfg.index))
         , _videoCallbackHeartbeat("video callback of channel " + std::to_string(chCfg.index))
         , _audioCallbackHeartbeat("audio callback of channel " + std::to_string(chCfg.index))
     {
@@ -199,6 +198,13 @@ namespace mxldl::channel
         }
     }
 
+    bool OutputChannel::isNewsForLog(std::string const& reason)
+    {
+        bool const other = reason != _retryReason;
+        _retryReason = reason;
+        return other || !_quietRetry;
+    }
+
     void OutputChannel::start()
     {
         _running.store(true);
@@ -257,18 +263,17 @@ namespace mxldl::channel
                 return;
             }
 
-            _heartbeat.beat();
             followLiveFlows();
             if (!_streamingUp.load())
             {
-                _heartbeat.rest(); // a start may take long
                 if (attempt > 0)
                 {
                     _reconnectTotal->inc();
                     _status.reconnects.fetch_add(1);
                 }
-                // Looked for every second, logged once a minute after the first tries.
-                _quietRetry = attempt >= 3 && _sourceUnavailable && steadyNowNs() - lastRetryLogNs < 60'000'000'000ULL;
+                // Looked for every second, logged once and then once a minute,
+                // or when the reason is another one.
+                _quietRetry = attempt > 0 && _sourceUnavailable && steadyNowNs() - lastRetryLogNs < 60'000'000'000ULL;
                 if (!_quietRetry)
                 {
                     lastRetryLogNs = steadyNowNs();
@@ -277,6 +282,7 @@ namespace mxldl::channel
                 {
                     attempt = 0;
                     _quietRetry = false;
+                    _retryReason.clear();
                 }
                 else
                 {
@@ -320,7 +326,6 @@ namespace mxldl::channel
             superviseStalls();
             waitForWork(std::chrono::milliseconds(100));
         }
-        _heartbeat.rest();
     }
 
     void OutputChannel::probeStreamTime()
@@ -439,7 +444,7 @@ namespace mxldl::channel
             _videoConfig = _videoReader->configInfo();
             if (auto const details = formatMismatch())
             {
-                if (!_quietRetry)
+                if (isNewsForLog(*details))
                 {
                     log::error("output_format_mismatch",
                         {
@@ -490,7 +495,7 @@ namespace mxldl::channel
             // output on and off at every try.
             if (!waitForShowableGrain())
             {
-                if (!_quietRetry)
+                if (isNewsForLog("no valid grain"))
                 {
                     log::warn("source_has_no_valid_grain",
                         {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"flow_id", _cfg.videoFlowId.toString()}});
@@ -800,7 +805,7 @@ namespace mxldl::channel
         }
         catch (std::exception const& e)
         {
-            if (!_quietRetry || !_sourceUnavailable)
+            if (isNewsForLog(e.what()) || !_sourceUnavailable)
             {
                 log::warn("output_channel_bringup_exception", {{"channel_index", _cfg.index}, {"details", e.what()}});
             }
@@ -1162,8 +1167,8 @@ namespace mxldl::channel
     void OutputChannel::onFrameCompleted(std::uint64_t /*frameId*/, dl::CompletionResult result)
     {
         auto const deliveredNs = steadyNowNs(); // before the lock: when the card called
-        util::Heartbeat::Running const running{_videoCallbackHeartbeat};
         std::lock_guard const callbackLock{_callbackMutex};
+        util::Heartbeat::Running const running{_videoCallbackHeartbeat};
         if (!_playing.load())
         {
             return;
@@ -1282,8 +1287,8 @@ namespace mxldl::channel
 
     void OutputChannel::onRenderAudio(bool /*preroll*/)
     {
-        util::Heartbeat::Running const running{_audioCallbackHeartbeat};
         std::lock_guard const callbackLock{_callbackMutex};
+        util::Heartbeat::Running const running{_audioCallbackHeartbeat};
         if (_audioFlows.empty() || !_playback)
         {
             return;

@@ -229,7 +229,6 @@ namespace mxldl::channel
         std::uint64_t _recentWindowStart = 0;
 
         std::thread _supervisor;
-        util::Heartbeat _heartbeat; // of the supervisor
         util::Heartbeat _videoCallbackHeartbeat;
         util::Heartbeat _audioCallbackHeartbeat;
         std::atomic<bool> _running{false};
@@ -242,6 +241,7 @@ namespace mxldl::channel
         ReopenSchedule _reopen; // supervisor thread only
         bool _sourceUnavailable = false; // the last bring-up failed because of the source; supervisor thread only
         bool _quietRetry = false; // this try for a source that is still missing is not logged; supervisor thread only
+        std::string _retryReason; // why the last try failed; supervisor thread only
         bool _reopenDegraded = false; // supervisor thread only
         std::map<std::uint64_t, std::uint64_t> _reopenedFiles; // inode, steady ns of the last re-open; supervisor thread only
 
@@ -322,5 +322,7 @@ namespace mxldl::channel
         ops::Gauge* _readOffsetGauge = nullptr;
 
         void setState(State s);
+        /// True when a failed try for a missing source is worth a log line.
+        bool isNewsForLog(std::string const& reason);
     };
 }
