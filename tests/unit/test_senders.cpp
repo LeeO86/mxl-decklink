@@ -11,6 +11,8 @@
 #include <thread>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <doctest/doctest.h>
@@ -22,6 +24,7 @@
 #include "mxlbridge/domain.hpp"
 #include "mxlbridge/videoreader.hpp"
 #include "ops/health.hpp"
+#include "ops/httpserver.hpp"
 #include "ops/metrics.hpp"
 #include "util/heartbeat.hpp"
 #include "util/v210.hpp"
@@ -43,6 +46,7 @@ namespace
         std::atomic<std::int64_t> longestCallbackNs{0};
         std::atomic<bool> announceChange{false}; // report the mode again as a new one
         std::atomic<bool> hang{false}; // the card does not come back from an open or a mode change
+        std::atomic<bool> hangInStop{false};
     };
 
     /// Delivers one frame per frame period with 960 samples whose value counts
@@ -72,6 +76,10 @@ namespace
         }
         void stop() override
         {
+            while (_input.hangInStop)
+            {
+                std::this_thread::sleep_for(10ms);
+            }
             _running = false;
             if (_thread.joinable())
             {
@@ -540,4 +548,63 @@ TEST_CASE("/livez names a thread that did not move for 10 s, never a channel who
     hung.rest();
     CHECK(health.livez().status == 200);
     bench.input.hang = false;
+}
+
+TEST_CASE("/livez answers while a card stops slowly and /readyz waits for it")
+{
+    Bench bench("HD720p50");
+    config::Config const cfg;
+    ops::HealthService health(cfg, *bench.channels, bench.metrics);
+    std::unique_ptr<ops::HttpServer> server;
+    for (int port = 49300; port < 49400 && !server; ++port)
+    {
+        try
+        {
+            server = std::make_unique<ops::HttpServer>(
+                port, [&](ops::HttpRequest const& r) { return r.path == "/livez" ? health.livez() : health.readyz(); }, "test-http");
+            server->start();
+        }
+        catch (std::runtime_error const&)
+        {
+            server.reset();
+        }
+    }
+    REQUIRE(server);
+    // The status line, empty after `seconds` without an answer.
+    auto const get = [&](std::string const& path, int seconds) {
+        int const fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        timeval const tv{seconds, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<std::uint16_t>(server->port()));
+        std::string answer;
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0)
+        {
+            auto const request = "GET " + path + " HTTP/1.1\r\n\r\n";
+            ::send(fd, request.data(), request.size(), MSG_NOSIGNAL);
+            char buffer[64] = {};
+            auto const n = ::recv(fd, buffer, sizeof buffer, 0);
+            answer.assign(buffer, n > 0 ? static_cast<std::size_t>(n) : 0);
+        }
+        ::close(fd);
+        return answer.substr(0, 12);
+    };
+    bench.channels->startAll();
+    REQUIRE(within(5s, [&] { return bench.written(bench.video()); }));
+    REQUIRE(get("/readyz", 2) == "HTTP/1.1 200");
+
+    bench.input.hangInStop = true;
+    bench.ch.commitBatchHintVideo = 2; // restarts the channel
+    std::thread restart([&] { (void)bench.channels->applyChannels({bench.ch}); });
+    std::this_thread::sleep_for(200ms);
+    CHECK(get("/readyz", 1).empty()); // still waits
+    for (int i = 0; i < 3; ++i)
+    {
+        CHECK(get("/livez", 2) == "HTTP/1.1 200");
+    }
+    bench.input.hangInStop = false;
+    restart.join();
+    CHECK(within(5s, [&] { return get("/readyz", 2) == "HTTP/1.1 200"; }));
 }

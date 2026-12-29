@@ -175,6 +175,11 @@ per input at 1080p50 (10 grains of 5.5 MB), 220 MB at 2160p50; audio is under
 1 MB per flow. SPECIFICATION §6.3 has CPU and memory per card (estimates, not
 measured). No GPU is used. `/tmp` is not written.
 
+A long history has a price at a switch-on (`master_enable` true): the first
+writes into the new flow are slow. At 2160p50 with 1 s of history about 60
+callbacks take 10 to 25 ms (a frame has 20 ms), and a busy host can lose a frame
+with its 20 ms of audio. Keep the default of 200 ms for UHD.
+
 An input with `CHx_VIDEO_MODE=auto` that sees another format writes new flows
 with new ids; receivers of the old flow must be connected again. The same
 happens when `CHx_VIDEO_MODE` of an input is changed in the web UI: its video

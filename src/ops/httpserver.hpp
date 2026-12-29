@@ -68,6 +68,6 @@ namespace mxldl::ops
         std::atomic<int> _active{0}; // connections being served right now (one thread each)
         std::mutex _waitingMu;
         std::vector<int> _waiting; // connections whose request is not complete yet, oldest first
-        std::mutex _handlerMu; // the handler runs one request at a time, as before
+        std::mutex _handlerMu; // the handler runs one request at a time; /livez beside them
     };
 }
