@@ -74,7 +74,9 @@ RUN git -c init.defaultBranch=main init /opt/nmos-cpp \
 # libDeckLinkAPI.so is dlopen'ed at runtime, never linked (§5.1).
 COPY . /src
 COPY --from=webui /web/dist /src/web/dist
-RUN cmake -S /src -B /src/build -G Ninja \
+# The unit tests need real tmpfs with room for 1080 flows (55 MiB each);
+# /dev/shm of an image build has only 64 MiB.
+RUN --mount=type=tmpfs,target=/dev/shm cmake -S /src -B /src/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         "-DCMAKE_PREFIX_PATH=/opt/mxl;/tmp/mxl/build/vcpkg_installed/x64-linux" \
         -DMXL_DECKLINK_BUILD_TESTS=ON \
