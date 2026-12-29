@@ -361,7 +361,7 @@ namespace mxldl::channel
             audioFlows.push_back({_cfg.audioFlows[i], audioIds[i], nullptr});
         }
         {
-            std::lock_guard const lock{_writerMutex};
+            auto const lock = lockWriters();
             _audioFlows.swap(audioFlows);
         }
         if (auto const err = syncWriters())
@@ -466,7 +466,7 @@ namespace mxldl::channel
                 try
                 {
                     auto other = on ? open() : nullptr;
-                    std::lock_guard const lock{_writerMutex};
+                    auto const lock = lockWriters();
                     writer.swap(other);
                     // `other`, the former writer, is released after the lock.
                 }
@@ -535,7 +535,7 @@ namespace mxldl::channel
         std::vector<AudioFlowWriter> audio;
         std::unique_ptr<mxlbridge::AncWriter> anc;
         {
-            std::lock_guard const lock{_writerMutex};
+            auto const lock = lockWriters();
             video.swap(_videoWriter);
             audio.swap(_audioFlows);
             anc.swap(_ancWriter);
@@ -586,7 +586,7 @@ namespace mxldl::channel
         {
             return; // format change in progress (§3.8)
         }
-        std::lock_guard const lock{_writerMutex}; // held elsewhere only to exchange pointers
+        auto const lock = lockWriters(); // held elsewhere only to exchange pointers
 
         auto const tai = frameTimestampTai(video);
         // Interlaced (util/interlace.hpp): frame k from the frame's start

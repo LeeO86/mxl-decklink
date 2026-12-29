@@ -121,6 +121,15 @@ namespace mxldl::channel
         // The hot path holds _writerMutex while it writes a frame. Everybody
         // else only exchanges pointers under it, so it never waits for files.
         std::mutex _writerMutex;
+        /// Held while waiting for _writerMutex: a capture callback that takes
+        /// longer than a frame period would lock _writerMutex again at once,
+        /// and the supervisor would not get it for seconds.
+        std::mutex _writerQueue;
+        [[nodiscard]] std::unique_lock<std::mutex> lockWriters()
+        {
+            std::lock_guard const turn{_writerQueue};
+            return std::unique_lock{_writerMutex};
+        }
         std::unique_ptr<mxlbridge::VideoWriter> _videoWriter;
         std::vector<AudioFlowWriter> _audioFlows;
         std::unique_ptr<mxlbridge::AncWriter> _ancWriter;
