@@ -176,15 +176,22 @@ per input at 1080p50 (10 grains of 5.5 MB), 220 MB at 2160p50; audio is under
 measured). No GPU is used. `/tmp` is not written.
 
 An input with `CHx_VIDEO_MODE=auto` that sees another format writes new flows
-with new ids; receivers of the old flow must be connected again. Any other
-setting of the format (`CHx_VIDEO_MODE`, `CHx_AFn_CHANNEL_COUNT`) keeps the ids
-of the configuration: set a new flow id together with it.
+with new ids; receivers of the old flow must be connected again. The same
+happens when `CHx_VIDEO_MODE` of an input is changed in the web UI: its video
+and ANC flow get new ids, which are saved, and the audio flows keep theirs. An
+id that is set by the environment stays (log `flow_id_kept_for_new_format`),
+and so do all ids when `CHx_PIXEL_FORMAT` or `CHx_AFn_CHANNEL_COUNT` changes:
+set a new flow id together with it.
+
+An output whose source stops holds the last picture, with silence, until the
+source is back; there is no time limit. The channel is `degraded` meanwhile.
 
 State files: `mxl-decklink.json` and `state/connections.json` in `CONFIG_DIR`
 (or `STATE_DIR`, its second name).
 
 Sender and receiver labels are `<CHx_LABEL> Video`, `<CHx_LABEL> Audio` and
-`<CHx_LABEL> Data`. Planned connections use them, so keep `CHx_LABEL` stable
+`<CHx_LABEL> Data`; from the second audio flow of a channel on with its number
+(`<CHx_LABEL> Audio 2`). Planned connections use them, so keep `CHx_LABEL` stable
 and give each channel its own (the log and the dashboard warn otherwise).
 
 ### Exit codes
@@ -193,7 +200,7 @@ and give each channel its own (the log and the dashboard warn otherwise).
 |---|---|
 | 0 | The process is still running. SIGTERM does not use 0. |
 | 2 | The card profile changed outside this process. |
-| 75 | Temporary failure: card retries exhausted, or a TCP port cannot be bound. |
+| 75 | Temporary failure: `/dev/blackmagic` is missing, card retries exhausted, or a TCP port cannot be bound. |
 | 78 | Invalid configuration, including a `domain_def.json` id that does not match `MXL_OUTPUT_DOMAIN_ID`. |
 | 143 | SIGTERM or SIGINT finished (or the shutdown watchdog fired). |
 
@@ -332,7 +339,7 @@ read-only in the UI).
 |---|---|
 | 0 | The process is still running. SIGTERM does not use 0. |
 | 2 | The card profile changed outside this process. |
-| 75 | Temporary failure: card retries exhausted, or a TCP port cannot be bound. |
+| 75 | Temporary failure: `/dev/blackmagic` is missing, card retries exhausted, or a TCP port cannot be bound. |
 | 78 | Invalid configuration, including a `domain_def.json` id that does not match `MXL_OUTPUT_DOMAIN_ID`. |
 | 143 | SIGTERM or SIGINT finished (or the shutdown watchdog fired). |
 

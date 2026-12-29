@@ -191,6 +191,12 @@ def main():
     assert http("GET", path("receivers", receiver) + "/active")[1]["transport_params"][0] == {"mxl_domain_id": DOMAIN_ID, "mxl_flow_id": VIDEO}
     print("ok: null is the own value, a foreign domain is 400 and changes nothing")
 
+    for kind, channel_label in (("senders", "in"), ("receivers", "out")):
+        for name in ("Audio", "Audio 2"):
+            hint = resource(kind, f"{channel_label} {name}")["tags"]["urn:x-nmos:tag:grouphint/v1.0"]
+            assert hint == [f"{channel_label}:{name}"], hint
+    print("ok: the second audio flow has a number")
+
     # A switch for later is not lost when the channel restarts before.
     patch(video, False, mode="activate_scheduled_relative", when="3:0")
     code, answer = http("PUT", "/api/config", {"set": {"CH0_COMMIT_BATCH_HINT": 2}}, port=WEB)
@@ -237,6 +243,28 @@ def main():
     stop()
     print("ok: a switch during a format change")
 
+    # Another video mode set by the user: the new format has a new flow id, everywhere at once.
+    with open(f"{CONFIG}/mxl-decklink.json", "w") as f:
+        json.dump({k: str(v) for k, v in INPUT.items()}, f)
+    start({})
+    until("all flows", lambda: flows() == every)
+    code, answer = http("PUT", "/api/config", {"set": {"CH0_VIDEO_MODE": "HD1080p25"}}, port=WEB)
+    assert code == 200 and answer["channels_restarted"] == [0], answer
+    until("the new flows", lambda: len(flows()) == 4 and not flows() & {VIDEO, ANC} and set(AUDIO) < flows())
+    new = resource("senders", "in Video")["flow_id"]
+    assert new in flows()
+    flow = resource("flows", "in Video")
+    assert (flow["id"], flow["frame_height"], flow["grain_rate"]["numerator"]) == (new, 1080, 25), flow
+    agree(video, True, new)
+    after = flows()
+    stop()
+    start({})
+    until("the same flows after a restart", lambda: flows() == after)
+    agree(video, True, new)
+    stop()
+    os.remove(f"{CONFIG}/mxl-decklink.json")
+    print("ok: a new video mode gives new flow ids")
+
     start({**INPUT, **channel(1, "output", "in")})
     assert "'in': channels 0, 1" in events("channel_label_duplicate")[-1]["details"]
     stop()
@@ -251,6 +279,9 @@ def main():
     run_error(78, "LOG_LEVEL", INPUT, LOG_LEVEL="loud")
     run_error(78, "STATE_DIR", INPUT, CONFIG_DIR="/somewhere")
     run_error(78, "MXL_HISTORY_DURATION_NS", INPUT, MXL_HISTORY_DURATION_NS=1000000, MXL_HISTORY_DURATION_MS=2)
+    if not os.path.exists("/dev/blackmagic"):
+        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../docker/entrypoint.sh")
+        assert subprocess.run(["bash", script], env={"PATH": os.environ["PATH"]}, capture_output=True).returncode == 75
     print("ok: same labels, start errors")
 
 
