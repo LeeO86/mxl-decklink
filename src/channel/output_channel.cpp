@@ -55,6 +55,12 @@ namespace mxldl::channel
         // moved for this many frame periods, timed across calls: a live
         // writer that writes a frame's worth at a time moves it every period.
         constexpr std::uint64_t kStallPeriods = 2;
+        // An audio writer moves its head by its block; a larger step (200 ms)
+        // is a source that came back, not its block.
+        constexpr std::uint64_t kMaxWriteStep = 9600;
+        // How long an audio flow that plays late is watched before it goes
+        // back into sync.
+        constexpr std::uint64_t kAudioWindowNs = 2'000'000'000ULL;
         // §2.4: a read more than this many grains (plus the read offset)
         // behind the source's newest grain skips ahead to it.
         constexpr std::uint64_t kCatchUpGrains = 2;
@@ -162,7 +168,11 @@ namespace mxldl::channel
             _missingSamples.push_back(&metrics.counter("mxl_decklink_input_missing_samples_total",
                 "Output: samples per channel that an audio flow did not give in time (played as silence or skipped)",
                 withLabel("input", ("audio" + std::to_string(_cfg.audioFlows[i].index)).c_str())));
+            _audioBehind.push_back(&metrics.gauge("mxl_decklink_audio_behind_picture_samples",
+                "Output: an audio flow that comes too late for the history plays this many samples after its picture (0 = in sync)",
+                withLabel("input", ("audio" + std::to_string(_cfg.audioFlows[i].index)).c_str())));
         }
+        _audioNotTaken = &metrics.counter("mxl_decklink_audio_samples_not_taken_total", "Output: samples per channel that the card did not take", labels);
         _framesLate = &metrics.counter("mxl_decklink_frames_late_total", "Frames displayed late", labels);
         _reconnectTotal = &metrics.counter("mxl_decklink_reconnect_total", "Channel reconnect attempts", labels);
         _flowReopens = &metrics.counter("mxl_decklink_flow_reopens_total", "MXL flows re-created by their writer; the reader was re-opened", labels);
@@ -475,6 +485,8 @@ namespace mxldl::channel
                         slot.reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(readerPath(afCfg.readerDomainPath, afCfg.readerDomainId, afCfg.flowId)), afCfg.flowId.toString());
                         slot.config = slot.reader->configInfo();
                         slot.missingSamples = _missingSamples[_audioFlows.size()];
+                        slot.behindGauge = _audioBehind[_audioFlows.size()];
+                        slot.behindGauge->set(0);
                     }
                     // Nil UUID = unassigned: mapped DeckLink channels stay silent.
                     _audioFlows.push_back(std::move(slot));
@@ -705,7 +717,6 @@ namespace mxldl::channel
                 _audioGrain = 0;
                 _audioStreamEnd = 0;
                 _audioScheduleFailed = false;
-                _audioTooLateLogged = false;
             }
 
             // Grains the source does not have (older than a new mirror, or a
@@ -903,7 +914,7 @@ namespace mxldl::channel
             {
                 if (af.reader && !af.flowInvalid && !af.stalled)
                 {
-                    noteHead(af.reader->headIndex(), beforeNs, af.lastHead, af.headChangeNs);
+                    noteAudio(af, beforeNs);
                 }
             }
             if (_sync)
@@ -1073,21 +1084,37 @@ namespace mxldl::channel
             // The preroll may wait: the card does not play yet.
             auto const now = steadyNowNs();
             auto const wait = _playing.load() ? (readUntil > now ? readUntil - now : 0) : kStallPeriods * _periodNs;
-            if (!readAudio(shown, wait) && adjust == 0 && _playing.load() && _videoReader &&
-                _videoReader->headIndex() <= grainIndex + _audioMaxLag)
+            if (!readAudio(shown, wait) && _playing.load())
             {
-                // The picture is there, its audio comes later than the card
-                // can wait for: repeat the last frame, as for a late picture,
-                // so the read position slips behind the audio too.
-                if (status == MXL_STATUS_OK)
+                if (_videoReader && _videoReader->headIndex() > shown + _audioMaxLag)
                 {
-                    status = MXL_ERR_OUT_OF_RANGE_TOO_EARLY;
-                    reason = RepeatReason::SourceLate;
-                    noteLate(steadyNowNs());
+                    // The history has no older picture to wait with: the
+                    // audio plays late from now on, instead of not at all.
+                    for (std::size_t slot = 0; slot < _audioFlows.size(); ++slot)
+                    {
+                        if (_audioFlows[slot].late && audioWriting(_audioFlows[slot], steadyNowNs()))
+                        {
+                            setAudioBehind(slot, reachableBehind(_audioFlows[slot], util::audioSampleIndexOfFrame(_videoRate, shown + 1)));
+                        }
+                    }
+                    (void)readAudio(shown, 0);
                 }
-                adjust = -1;
-                --shown;
-                (void)readAudio(shown, 0);
+                else if (adjust == 0 || shown > grainIndex)
+                {
+                    // The picture is there, its audio comes later than the card
+                    // can wait for: repeat the last frame, as for a late picture,
+                    // so the read position slips behind the audio too. Also when
+                    // the read just jumped to this picture (`shown`).
+                    if (status == MXL_STATUS_OK)
+                    {
+                        status = MXL_ERR_OUT_OF_RANGE_TOO_EARLY;
+                        reason = RepeatReason::SourceLate;
+                        noteLate(steadyNowNs());
+                    }
+                    --adjust;
+                    --shown;
+                    (void)readAudio(shown, 0);
+                }
             }
         }
 
@@ -1299,12 +1326,121 @@ namespace mxldl::channel
         }
     }
 
-    std::uint64_t OutputChannel::audioLag(AudioFlowReader const& flow, std::uint64_t videoHead) const
+    void OutputChannel::noteAudio(AudioFlowReader& flow, std::uint64_t nowNs) const
     {
-        // The frame the flow's newest sample belongs to.
-        std::uint64_t const frame = flow.reader->headIndex() * static_cast<std::uint64_t>(_videoRate.numerator) /
-                                    (48000ULL * static_cast<std::uint64_t>(_videoRate.denominator));
-        return videoHead > frame ? videoHead - frame : 0;
+        auto const head = flow.reader->headIndex();
+        if (flow.headChangeNs != 0 && head > flow.lastHead && head - flow.lastHead <= kMaxWriteStep)
+        {
+            // A continuous writer moves by about a frame between two looks,
+            // one that writes large blocks by its block.
+            flow.writeStep = std::max(head - flow.lastHead, flow.writeStep - flow.writeStep / 8);
+        }
+        noteHead(head, nowNs, flow.lastHead, flow.headChangeNs);
+        if (_videoReader && !_videoStalled && !_videoFlowInvalid && audioWriting(flow, nowNs))
+        {
+            auto const picture = util::audioSampleIndexOfFrame(_videoRate, _videoReader->headIndex());
+            flow.lagPeak = std::max(flow.lagPeak, picture > head ? picture - head : 0);
+        }
+    }
+
+    bool OutputChannel::audioWriting(AudioFlowReader const& flow, std::uint64_t nowNs) const
+    {
+        auto const pauseNs = std::max(_periodNs, std::uint64_t{flow.writeStep * 1'000'000ULL / 48ULL});
+        return flow.writeStep != 0 && nowNs - flow.headChangeNs < pauseNs + pauseNs / 2;
+    }
+
+    bool OutputChannel::audioStopped(AudioFlowReader const& flow, std::uint64_t nowNs) const
+    {
+        auto const pauseNs = std::uint64_t{flow.writeStep * 1'000'000ULL / 48ULL};
+        return nowNs - flow.headChangeNs >= std::max<std::uint64_t>(kStallPeriods * _periodNs, pauseNs + pauseNs / 2);
+    }
+
+    std::uint64_t OutputChannel::reachableBehind(AudioFlowReader const& flow, std::uint64_t blockEnd) const
+    {
+        auto const head = flow.reader->headIndex();
+        return wholeFramesBehind(blockEnd > head ? blockEnd - head : 0);
+    }
+
+    std::uint64_t OutputChannel::wholeFramesBehind(std::uint64_t need) const
+    {
+        // Half a frame in reserve: with none, jitter alone moves a source
+        // that is late by about whole frames one frame further later on.
+        return (need + _maxSamplesPerFrame / 2 + _maxSamplesPerFrame - 1) / _maxSamplesPerFrame * _maxSamplesPerFrame;
+    }
+
+    void OutputChannel::setAudioBehind(std::size_t slot, std::uint64_t samples)
+    {
+        auto const handle = _audioFlows[slot].reader->handle();
+        auto const before = _audioFlows[slot].behind;
+        for (auto& af : _audioFlows)
+        {
+            if (af.reader && !af.flowInvalid && af.reader->handle() == handle)
+            {
+                af.behind = samples;
+                af.windowStartNs = 0;
+                if (af.behindGauge != nullptr)
+                {
+                    af.behindGauge->set(static_cast<double>(samples));
+                }
+                if (samples == 0 && af.behindLogged)
+                {
+                    af.behindLogged = false;
+                    log::info("audio_in_sync_again", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"audio_flow_index", af.cfg.index}});
+                }
+            }
+        }
+        // A flow that plays late does not hold the wait for the picture.
+        if (!_audioFlows[slot].stalled && (before == 0) != (samples == 0))
+        {
+            setAudioInGroup(handle, samples == 0);
+        }
+    }
+
+    void OutputChannel::checkAudioBehind(std::size_t slot, std::uint64_t nowNs)
+    {
+        auto& af = _audioFlows[slot];
+        if (af.windowStartNs == 0)
+        {
+            af.windowStartNs = nowNs;
+            af.lagPeak = af.lastLagPeak = af.needPeak = 0;
+        }
+        if (nowNs - af.windowStartNs < kAudioWindowNs)
+        {
+            return;
+        }
+        // In sync the picture waits for audio up to _audioMaxLag frames
+        // late. Back only when it is half a frame better than that, or a
+        // source at the limit would switch to and fro.
+        auto const frame = static_cast<std::uint64_t>(_maxSamplesPerFrame);
+        auto const inTime = _audioMaxLag * frame > frame ? _audioMaxLag * frame - frame / 2 : frame / 2;
+        if (af.behind != 0 && audioWriting(af, nowNs) && !_videoStalled)
+        {
+            if (af.lagPeak <= inTime)
+            {
+                setAudioBehind(slot, 0);
+            }
+            else if (auto const need = wholeFramesBehind(af.needPeak); af.behind > need + 2 * frame)
+            {
+                setAudioBehind(slot, need); // the source comes earlier than before, still too late
+            }
+            else if (!af.behindLogged && af.lastLagPeak != 0) // two windows: more than a moment
+            {
+                af.behindLogged = true;
+                log::warn("audio_too_late",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"audio_flow_index", af.cfg.index},
+                        {"behind_picture_samples", af.behind},
+                        {"longest_wait_frames", _audioMaxLag},
+                        {"details", "the audio comes too long after its picture for the flows' history; it plays late by that much"},
+                    });
+            }
+        }
+        af.windowStartNs = nowNs;
+        af.lastLagPeak = af.lagPeak;
+        af.lagPeak = 0;
+        af.needPeak = 0;
     }
 
     std::uint64_t OutputChannel::readableHead(std::uint64_t videoHead) const
@@ -1312,13 +1448,14 @@ namespace mxldl::channel
         std::uint64_t lag = 0;
         for (auto const& af : _audioFlows)
         {
-            if (af.reader && !af.flowInvalid && !af.stalled)
+            if (af.reader && !af.flowInvalid && !af.stalled && af.behind == 0)
             {
-                auto const flowLag = audioLag(af, videoHead);
-                lag = flowLag <= _audioMaxLag ? std::max(lag, flowLag) : lag;
+                auto const samples = std::max(af.lagPeak, af.lastLagPeak);
+                lag = std::max(lag, (samples + _maxSamplesPerFrame - 1) / _maxSamplesPerFrame);
             }
         }
-        return videoHead - lag;
+        lag = std::min(lag, _audioMaxLag);
+        return videoHead > lag ? videoHead - lag : 0;
     }
 
     bool OutputChannel::readAudio(std::uint64_t frame, std::uint64_t waitNs)
@@ -1355,19 +1492,40 @@ namespace mxldl::channel
             // A stalled flow is read without waiting, so it cannot hold the
             // DeckLink callback (§2.4 source stall); its channels stay silent.
             auto const before = steadyNowNs();
-            noteHead(af.reader->headIndex(), before, af.lastHead, af.headChangeNs);
-            bool const tooFar = _videoReader && !_videoStalled && audioLag(af, _videoReader->headIndex()) > _audioMaxLag;
-            auto const timeoutNs = af.stalled || tooFar || before >= until ? 0 : until - before;
-            auto const status = af.reader->readSamples(blockEnd, blockSamples, timeoutNs, pcm, deckChannels, af.cfg.deckLinkChannels, _cfg.audioSampleType);
+            noteAudio(af, before);
+            checkAudioBehind(slot, before);
+            // Far too late already: waiting can not help.
+            if (af.behind == 0 && !af.stalled && _videoReader && !_videoStalled && audioWriting(af, before) &&
+                af.lagPeak > (_audioMaxLag + 1) * _maxSamplesPerFrame)
+            {
+                setAudioBehind(slot, reachableBehind(af, blockEnd));
+            }
+            af.late = false;
+            auto const timeoutNs = af.stalled || af.behind != 0 || before >= until ? 0 : until - before;
+            auto const read = [&](std::uint64_t waitFor) {
+                return af.reader->readSamples(blockEnd - af.behind, blockSamples, waitFor, pcm, deckChannels, af.cfg.deckLinkChannels, _cfg.audioSampleType);
+            };
+            auto status = read(timeoutNs);
+            auto const now = steadyNowNs();
+            if (status != MXL_ERR_FLOW_INVALID)
+            {
+                noteAudio(af, now);
+            }
+            if (af.behind != 0 && audioWriting(af, now) &&
+                (status == MXL_ERR_OUT_OF_RANGE_TOO_EARLY || status == MXL_ERR_TIMEOUT || status == MXL_ERR_OUT_OF_RANGE_TOO_LATE))
+            {
+                // Later than so far, or the source jumped: follow it.
+                setAudioBehind(slot, reachableBehind(af, blockEnd));
+                status = read(0);
+            }
             if (status == MXL_ERR_FLOW_INVALID)
             {
                 markAudioFlowInvalid(slot);
                 continue;
             }
             _audioRead[slot] = status == MXL_STATUS_OK;
-            auto const now = steadyNowNs();
             auto const head = af.reader->headIndex();
-            noteHead(head, now, af.lastHead, af.headChangeNs);
+            af.needPeak = std::max(af.needPeak, blockEnd > head ? blockEnd - head : 0);
             bool const missing = status == MXL_ERR_OUT_OF_RANGE_TOO_EARLY || status == MXL_ERR_TIMEOUT;
             if (af.stalled)
             {
@@ -1375,30 +1533,18 @@ namespace mxldl::channel
                 if (head != af.stallHead)
                 {
                     setAudioStalled(slot, false);
-                    late = late || missing;
+                    af.late = missing;
                 }
             }
-            else if (missing && now - af.headChangeNs >= kStallPeriods * _periodNs)
+            else if (missing && audioStopped(af, now))
             {
-                // No new sample for two frame periods: the source stopped.
                 setAudioStalled(slot, true);
             }
-            else if (missing && !tooFar)
+            else if (missing)
             {
-                late = true; // the source writes; this block is ahead of it
+                af.late = true; // the source writes; this block is ahead of it
             }
-            else if (missing && _playing.load() && !_audioTooLateLogged)
-            {
-                _audioTooLateLogged = true;
-                log::warn("audio_too_late",
-                    {
-                        {"channel_index", _cfg.index},
-                        {"channel_label", _cfg.label},
-                        {"audio_flow_index", af.cfg.index},
-                        {"longest_wait_frames", _audioMaxLag},
-                        {"details", "the audio comes too long after its picture for the flows' history; it is silent"},
-                    });
-            }
+            late = late || af.late;
         }
         return !late;
     }
@@ -1418,7 +1564,13 @@ namespace mxldl::channel
         }
         void const* const pcm = _cfg.audioSampleType == config::AudioSampleType::Int32 ? static_cast<void const*>(_audioScratchInt32.data())
                                                                                       : static_cast<void const*>(_audioScratchInt16.data());
-        if (auto const err = _playback->scheduleAudio(pcm, static_cast<std::uint32_t>(blockSamples), at); err && !_audioScheduleFailed)
+        std::uint32_t taken = 0;
+        auto const err = _playback->scheduleAudio(pcm, static_cast<std::uint32_t>(blockSamples), at, taken);
+        if (taken < blockSamples)
+        {
+            _audioNotTaken->inc(static_cast<double>(blockSamples - taken));
+        }
+        if (err && !_audioScheduleFailed)
         {
             _audioScheduleFailed = true;
             log::warn("audio_schedule_failed", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"details", *err}});
@@ -1604,6 +1756,11 @@ namespace mxldl::channel
             if (af.reader && !af.flowInvalid && af.cfg.flowId == flowId)
             {
                 af.flowInvalid = true;
+                af.behind = af.writeStep = af.headChangeNs = af.windowStartNs = 0; // the new flow may come in time
+                if (af.behindGauge != nullptr)
+                {
+                    af.behindGauge->set(0);
+                }
                 _sourceTrouble.store(true);
                 af.stalled = false;
                 if (_sync)
@@ -1930,6 +2087,10 @@ namespace mxldl::channel
         // entry): they stall and resume together.
         auto const handle = reader->handle();
         auto const head = stalled ? reader->headIndex() : 0;
+        if (stalled && _audioFlows[slot].behind != 0 && !_audioFlows[slot].behindLogged)
+        {
+            setAudioBehind(slot, 0); // it was not late, it was about to stop
+        }
         for (auto& af : _audioFlows)
         {
             if (af.reader && !af.flowInvalid && af.reader->handle() == handle)
@@ -1937,31 +2098,41 @@ namespace mxldl::channel
                 af.stalled = stalled;
                 _sourceTrouble.store(true);
                 af.stallHead = head;
+                af.windowStartNs = 0; // what was measured around the stop does not count
             }
         }
-        if (_sync)
+        if (_audioFlows[slot].behind == 0) // one that plays late is not in the group
         {
-            try
-            {
-                if (stalled)
-                {
-                    _sync->removeReader(handle);
-                }
-                else
-                {
-                    _sync->addReader(handle);
-                }
-            }
-            catch (std::exception const& e)
-            {
-                log::warn("sync_group_add_failed", {{"channel_index", _cfg.index}, {"essence", "audio"}, {"details", e.what()}});
-            }
+            setAudioInGroup(handle, !stalled);
         }
         if (stalled)
         {
             _stallsAudio->inc();
         }
         updateStallClock();
+    }
+
+    void OutputChannel::setAudioInGroup(mxlFlowReader reader, bool in)
+    {
+        if (!_sync)
+        {
+            return;
+        }
+        try
+        {
+            if (in)
+            {
+                _sync->addReader(reader);
+            }
+            else
+            {
+                _sync->removeReader(reader);
+            }
+        }
+        catch (std::exception const& e)
+        {
+            log::warn("sync_group_add_failed", {{"channel_index", _cfg.index}, {"essence", "audio"}, {"details", e.what()}});
+        }
     }
 
     void OutputChannel::markStalledAudio()
@@ -1979,8 +2150,8 @@ namespace mxldl::channel
             auto& af = _audioFlows[slot];
             if (af.reader && !af.flowInvalid && !af.stalled)
             {
-                noteHead(af.reader->headIndex(), now, af.lastHead, af.headChangeNs);
-                if (now - af.headChangeNs >= kStallPeriods * _periodNs)
+                noteAudio(af, now);
+                if (audioStopped(af, now))
                 {
                     setAudioStalled(slot, true);
                 }

@@ -121,6 +121,7 @@ namespace
         /// the card shows each frame (by grain) and plays each audio block.
         std::vector<std::pair<std::int64_t, std::int64_t>> shownAt;
         std::vector<std::pair<std::int64_t, std::int64_t>> heardAt;
+        std::atomic<std::uint32_t> takeAudio{0xffffffff}; // the card takes at most this many samples of a block
         std::uint64_t cutBlocks = 0; // audio scheduled after its time: the card can not play all of it
         std::uint64_t audioGaps = 0; // holes and overlaps between blocks
 
@@ -294,8 +295,9 @@ namespace
             return id;
         }
 
-        std::optional<std::string> scheduleAudio(void const* pcm, std::uint32_t sampleFrames, std::int64_t streamSample) override
+        std::optional<std::string> scheduleAudio(void const* pcm, std::uint32_t sampleFrames, std::int64_t streamSample, std::uint32_t& taken) override
         {
+            taken = std::min(sampleFrames, _played->takeAudio.load());
             auto const n = static_cast<std::size_t>(sampleFrames) * static_cast<std::size_t>(_params.audioChannelCount);
             auto const* samples = static_cast<std::int32_t const*>(pcm);
             bool sound = false;
@@ -707,9 +709,11 @@ namespace
     class AudioSource
     {
     public:
-        AudioSource(mxlbridge::Domain& domain, mxlbridge::AudioFlowParams const& p, std::int32_t value, std::uint64_t block = 0, std::uint64_t lag = 0)
-            : _block(block)
-            , _lag(lag)
+        std::atomic<std::uint64_t> lag; // samples; changed while it runs: a jump
+
+        AudioSource(mxlbridge::Domain& domain, mxlbridge::AudioFlowParams const& p, std::int32_t value, std::uint64_t block = 0, std::uint64_t startLag = 0)
+            : lag(startLag)
+            , _block(block)
             , _writer(domain, p, 1)
             , _value(value)
             , _pump([this] {
@@ -719,7 +723,7 @@ namespace
                     return;
                 }
                 auto const rate = _writer.sampleRate();
-                auto const now = ::mxlGetCurrentIndex(&rate) - _lag;
+                auto const now = ::mxlGetCurrentIndex(&rate) - lag;
                 if (_last == 0)
                 {
                     _last = now - 4800;
@@ -748,7 +752,6 @@ namespace
 
     private:
         std::uint64_t _block;
-        std::uint64_t _lag;
         mxlbridge::AudioWriter _writer;
         std::int32_t _value;
         std::uint64_t _last = 0;
@@ -1755,43 +1758,257 @@ TEST_CASE("audio plays with its picture, whatever the card's clock does and afte
     }
 }
 
-TEST_CASE("audio that comes later than its picture holds the picture back; audio too late for the history is silent")
+namespace
 {
-    // 60 ms late: the read position slips until picture and audio are there.
-    // 180 ms late: more than the history of 200 ms allows; the picture goes on.
-    for (std::uint64_t const lag : {2880, 8640})
+    /// An output in `modeName` with a stamped picture and audio that comes
+    /// `lagMs` later, in blocks of `block` samples (0: as it comes).
+    struct LateAudio
     {
-        CAPTURE(lag);
-        Rig rig("avlag");
-        rig.withAudio();
-        auto video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
-        auto audio = std::make_unique<AudioSource>(*rig.domain, rig.audio, kStamped, 0, lag);
-        std::this_thread::sleep_for(200ms);
+        Rig rig{"avlag"};
+        config::VideoMode mode;
+        std::unique_ptr<VideoSource> video;
+        std::unique_ptr<InterlacedSource> fields;
+        std::unique_ptr<AudioSource> audio;
+        std::unique_ptr<channel::OutputChannel> out;
 
-        channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
-        out.start();
-        REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
-        std::this_thread::sleep_for(1s);
-        auto const missing = [&] { return rig.counter("mxl_decklink_input_missing_samples_total", "input", "audio1"); };
-        auto const repeats = out.status().framesRepeated.load();
-        auto const missingBefore = missing();
-        std::this_thread::sleep_for(3s); // longer than a catch-up needs
-        CHECK(out.status().framesRepeated.load() - repeats <= 1);
-        if (lag == 2880)
+        LateAudio(char const* modeName, std::uint64_t lagMs, std::uint64_t block, double cardSpeed = 1.0)
+            : mode(*config::lookupVideoMode(modeName))
         {
-            CHECK(missing() == missingBefore);
-            CHECK(rig.played->cutBlocks == 0);
-            CHECK(rig.played->avOffset(rig.played->pairCount() - 50) == 0);
+            rig.video.width = mode.width;
+            rig.video.height = mode.height;
+            rig.video.rateNumerator = mode.rateNumerator;
+            rig.video.rateDenominator = mode.rateDenominator;
+            rig.video.interlaced = mode.interlaced;
+            rig.video.bottomFieldFirst = mode.bottomFieldFirst;
+            rig.ch.videoModeName = mode.name;
+            rig.ch.videoMode = mode;
+            rig.played->cardSpeed = cardSpeed;
+            rig.withAudio();
+            if (mode.interlaced)
+            {
+                fields = std::make_unique<InterlacedSource>(*rig.domain, rig.video);
+            }
+            else
+            {
+                video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+            }
+            audio = std::make_unique<AudioSource>(*rig.domain, rig.audio, kStamped, block, lagMs * 48);
+            std::this_thread::sleep_for(300ms);
+            out = std::make_unique<channel::OutputChannel>(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+            out->start();
         }
-        else
+
+        ~LateAudio()
         {
-            CHECK(missing() - missingBefore >= 100 * 960.0);
+            out->stop();
         }
-        CHECK(rig.played->lateFrames() <= 2);
-        out.stop();
-        audio.reset();
-        video.reset();
+
+        /// Lowest and highest distance of the blocks from pair `from` to
+        /// their picture, in blocks of 20 ms (< 0: older than the picture).
+        std::pair<std::int64_t, std::int64_t> offsets(std::size_t from)
+        {
+            mxlRational const rate{mode.rateNumerator, mode.rateDenominator};
+            std::lock_guard const lock{rig.played->mutex};
+            auto const now = ::mxlGetCurrentIndex(&rate);
+            std::pair<std::int64_t, std::int64_t> range{1000, -1000};
+            for (auto i = from; i < rig.played->avPairs.size(); ++i)
+            {
+                auto const [block, grain] = rig.played->avPairs[i];
+                auto const full = now - (now - static_cast<std::uint64_t>(grain)) % kStampModulo;
+                auto const d = block - static_cast<std::int64_t>(util::audioSampleIndexOfFrame(rate, full) / 960 % kStampModulo);
+                range = {std::min(range.first, d), std::max(range.second, d)};
+            }
+            return range;
+        }
+
+        double behind()
+        {
+            auto labels = rig.labels();
+            labels.emplace_back("input", "audio1");
+            return rig.metrics.gauge("mxl_decklink_audio_behind_picture_samples", "", labels).value();
+        }
+
+        double missing()
+        {
+            return rig.counter("mxl_decklink_input_missing_samples_total", "input", "audio1");
+        }
+    };
+}
+
+TEST_CASE("audio later than its picture always has sound: in sync as far as the history allows, a fixed time late beyond that")
+{
+    struct Case
+    {
+        std::string mode;
+        std::uint64_t lagMs;
+        std::uint64_t block;
+        int inSync; // 1 yes, 0 no, -1 at the limit: either, but one of them
+    };
+    // 1.0.8 has sound in every one of these. History: 200 ms.
+    std::vector<Case> const cases = {
+        {"HD720p50", 0, 0, 1},
+        {"HD720p50", 60, 0, 1},
+        {"HD720p50", 100, 0, 1},
+        {"HD720p50", 140, 0, -1},
+        {"HD720p50", 180, 0, 0},
+        {"HD1080p25", 0, 0, 1},
+        {"HD1080p25", 40, 0, -1},
+        {"HD1080p25", 60, 0, -1},
+        {"HD1080p25", 100, 0, 0},
+        {"HD1080i50", 40, 0, -1},
+        {"HD1080i50", 60, 0, -1},
+        {"HD1080i50", 80, 0, -1},
+        {"HD1080i50", 120, 0, 0},
+        {"HD720p50", 0, 2048, 1},
+        {"HD720p50", 0, 4096, 1},
+        {"HD1080p25", 0, 2048, -1},
+        {"HD1080p25", 0, 4096, -1},
+    };
+    for (auto const& c : cases)
+    {
+        CAPTURE(c.mode);
+        CAPTURE(c.lagMs);
+        CAPTURE(c.block);
+        LogCapture logs;
+        LateAudio t(c.mode.c_str(), c.lagMs, c.block);
+        REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
+        std::this_thread::sleep_for(2500ms);
+        auto const blocks = t.rig.played->blocks();
+        auto const sound = t.rig.played->soundBlocks();
+        auto const pairs = t.rig.played->pairCount();
+        auto const missing = t.missing();
+        auto const repeats = t.out->status().framesRepeated.load();
+        auto const behind = t.behind();
+        std::this_thread::sleep_for(3s);
+        CHECK(t.rig.played->soundBlocks() - sound == t.rig.played->blocks() - blocks);
+        CHECK(t.rig.played->blocks() - blocks >= 60);
+        CHECK(t.missing() == missing);
+        CHECK(t.out->status().framesRepeated.load() - repeats <= 1);
+        if (c.inSync < 0 && behind == 0 && t.behind() != 0)
+        {
+            continue; // at the limit: it went over to late, once (no way back while it is there)
+        }
+        CHECK(t.behind() == behind);
+        // The offset is one value, the one of the metric (stamps: 20 ms).
+        auto const [lowest, highest] = t.offsets(pairs);
+        CAPTURE(behind);
+        CHECK(lowest == -static_cast<std::int64_t>(behind / 960));
+        CHECK(highest == lowest);
+        if (c.inSync >= 0)
+        {
+            CHECK((behind == 0) == (c.inSync == 1));
+        }
+        CHECK(logs.of("audio_too_late").size() == (behind == 0 ? 0 : 1));
+        CHECK(t.rig.played->cutBlocks <= 1);
     }
+}
+
+TEST_CASE("audio at the limit does not switch between in sync and late while the card's clock drifts")
+{
+    // 2 % off for 10 s: the phase between card and source passes a whole
+    // frame five times.
+    for (double const speed : {1.02, 0.98})
+    {
+        CAPTURE(speed);
+        LateAudio t("HD1080p25", 60, 0, speed);
+        REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
+        std::this_thread::sleep_for(500ms);
+        auto const silent = [&] { return t.rig.played->blocks() - t.rig.played->soundBlocks(); };
+        auto const before = silent();
+        int changes = 0;
+        bool late = t.behind() != 0;
+        for (int i = 0; i < 1000; ++i)
+        {
+            std::this_thread::sleep_for(10ms);
+            if (auto const now = t.behind() != 0; now != late)
+            {
+                ++changes;
+                late = now;
+            }
+        }
+        CHECK(changes <= 1);
+        CHECK(silent() == before);
+    }
+}
+
+TEST_CASE("audio that was too late is in sync again once it comes in time")
+{
+    for (std::string const mode : {"HD720p50", "HD1080p25"})
+    {
+        CAPTURE(mode);
+        LogCapture logs;
+        LateAudio t(mode.c_str(), 180, 0);
+        REQUIRE(waitUntil([&] { return logs.of("audio_too_late").size() == 1; }, 8s)); // once the distance is settled
+        CHECK(t.behind() > 0);
+        t.audio->lag = 0;
+        CHECK(waitUntil([&] { return t.behind() == 0; }, 5s));
+        std::this_thread::sleep_for(500ms);
+        auto const pairs = t.rig.played->pairCount();
+        auto const missing = t.missing();
+        std::this_thread::sleep_for(1500ms);
+        CHECK(t.offsets(pairs) == std::pair<std::int64_t, std::int64_t>{0, 0});
+        CHECK(t.missing() == missing);
+        CHECK(logs.of("audio_too_late").size() == 1);
+        CHECK(logs.of("audio_in_sync_again").size() == 1);
+    }
+}
+
+TEST_CASE("audio that only stops is not called too late, and is in sync when it comes back")
+{
+    for (std::string const mode : {"HD720p50", "HD1080p25"})
+    {
+        CAPTURE(mode);
+        LogCapture logs;
+        // 1 % off: it stops at every phase between card and source.
+        LateAudio t(mode.c_str(), 0, 0, 1.01);
+        REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
+        for (int i = 0; i < 12; ++i)
+        {
+            CAPTURE(i);
+            t.audio->paused = true;
+            std::this_thread::sleep_for(400ms);
+            t.audio->paused = false;
+            std::this_thread::sleep_for(300ms);
+            CHECK(t.behind() == 0);
+        }
+        CHECK(logs.of("audio_too_late").empty());
+    }
+}
+
+TEST_CASE("the frame after a jump to the source's newest picture has its sound; audio the card does not take is counted")
+{
+    // Two frames of preroll at 50 frames/s: 12 ms to wait, and the sound of
+    // the newest picture needs up to 20 ms.
+    Rig rig("jump");
+    rig.withAudio();
+    rig.ch.outputPrerollGrains = 2;
+    auto video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+    auto audio = std::make_unique<AudioSource>(*rig.domain, rig.audio, kStamped);
+    std::this_thread::sleep_for(200ms);
+    channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    out.start();
+    REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
+    std::this_thread::sleep_for(500ms);
+    auto const silent = [&] { return rig.played->blocks() - rig.played->soundBlocks(); };
+    auto const before = silent();
+    for (int i = 0; i < 6; ++i)
+    {
+        // The picture stops, the sound goes on.
+        video->paused = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(203 + 3 * i));
+        video->paused = false;
+        std::this_thread::sleep_for(300ms);
+    }
+    CHECK(silent() == before);
+
+    auto const refused = [&] { return rig.counter("mxl_decklink_audio_samples_not_taken_total"); };
+    CHECK(refused() == 0.0);
+    rig.played->takeAudio = 100; // of each block
+    std::this_thread::sleep_for(500ms);
+    CHECK(refused() >= 20 * 860.0);
+    out.stop();
+    audio.reset();
+    video.reset();
 }
 
 TEST_CASE("the supervisor gets its turn while every frame waits for its audio")

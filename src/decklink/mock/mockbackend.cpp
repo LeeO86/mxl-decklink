@@ -478,8 +478,9 @@ namespace mxldl::dl
                 return id;
             }
 
-            std::optional<std::string> scheduleAudio(void const* /*pcm*/, std::uint32_t sampleFrames, std::int64_t /*streamSample*/) override
+            std::optional<std::string> scheduleAudio(void const* /*pcm*/, std::uint32_t sampleFrames, std::int64_t /*streamSample*/, std::uint32_t& taken) override
             {
+                taken = sampleFrames;
                 _bufferedAudio.fetch_add(sampleFrames);
                 return std::nullopt;
             }

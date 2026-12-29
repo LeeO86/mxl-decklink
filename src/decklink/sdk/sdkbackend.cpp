@@ -520,18 +520,19 @@ namespace mxldl::dl
                 return frameId;
             }
 
-            std::optional<std::string> scheduleAudio(void const* interleavedPcm, std::uint32_t sampleFrames, std::int64_t streamSample) override
+            std::optional<std::string> scheduleAudio(void const* interleavedPcm, std::uint32_t sampleFrames, std::int64_t streamSample,
+                std::uint32_t& taken) override
             {
-                uint32_t written = 0;
+                taken = 0;
                 auto const hr =
-                    _output->ScheduleAudioSamples(const_cast<void*>(interleavedPcm), sampleFrames, streamSample, bmdAudioSampleRate48kHz, &written);
+                    _output->ScheduleAudioSamples(const_cast<void*>(interleavedPcm), sampleFrames, streamSample, bmdAudioSampleRate48kHz, &taken);
                 if (hr != S_OK)
                 {
                     return hresultMessage("ScheduleAudioSamples", hr);
                 }
-                if (written < sampleFrames)
+                if (taken < sampleFrames)
                 {
-                    return "ScheduleAudioSamples took " + std::to_string(written) + " of " + std::to_string(sampleFrames) + " samples";
+                    return "ScheduleAudioSamples took " + std::to_string(taken) + " of " + std::to_string(sampleFrames) + " samples";
                 }
                 return std::nullopt;
             }
