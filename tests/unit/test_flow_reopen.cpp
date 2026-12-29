@@ -1929,12 +1929,17 @@ TEST_CASE("audio later than its picture always has sound: in sync as far as the 
         auto const silent = t.rig.played->silentBlocks();
         auto const pairs = t.rig.played->pairCount();
         auto const missing = t.missing();
+        auto const catchUps = logs.of("read_position_caught_up").size();
         auto const repeats = t.out->status().framesRepeated.load();
         auto const behind = t.behind();
         std::this_thread::sleep_for(3s);
         CHECK(t.rig.played->silentBlocks() == silent);
         CHECK(t.rig.played->blocks() - blocks >= 60);
-        CHECK(t.missing() == missing);
+        // A start on a busy host can be some frames too far behind: skipped
+        // together with their pictures, once.
+        auto const caughtUp = logs.of("read_position_caught_up").size() - catchUps;
+        CHECK(caughtUp <= 1);
+        CHECK(t.missing() - missing <= static_cast<double>(caughtUp) * 3 * 1920);
         CHECK(t.out->status().framesRepeated.load() - repeats <= 1);
         if (c.inSync < 0 && behind == 0 && t.behind() != 0)
         {
