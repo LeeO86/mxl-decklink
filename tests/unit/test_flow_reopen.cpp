@@ -236,6 +236,12 @@ namespace
             return n;
         }
 
+        std::uint64_t silentBlocks()
+        {
+            std::lock_guard const lock{mutex};
+            return audioBlocks - audioBlocksWithSound;
+        }
+
         std::uint64_t soundBlocks()
         {
             std::lock_guard const lock{mutex};
@@ -1874,13 +1880,13 @@ TEST_CASE("audio later than its picture always has sound: in sync as far as the 
         REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
         std::this_thread::sleep_for(2500ms);
         auto const blocks = t.rig.played->blocks();
-        auto const sound = t.rig.played->soundBlocks();
+        auto const silent = t.rig.played->silentBlocks();
         auto const pairs = t.rig.played->pairCount();
         auto const missing = t.missing();
         auto const repeats = t.out->status().framesRepeated.load();
         auto const behind = t.behind();
         std::this_thread::sleep_for(3s);
-        CHECK(t.rig.played->soundBlocks() - sound == t.rig.played->blocks() - blocks);
+        CHECK(t.rig.played->silentBlocks() == silent);
         CHECK(t.rig.played->blocks() - blocks >= 60);
         CHECK(t.missing() == missing);
         CHECK(t.out->status().framesRepeated.load() - repeats <= 1);
@@ -1913,7 +1919,7 @@ TEST_CASE("audio at the limit does not switch between in sync and late while the
         LateAudio t("HD1080p25", 60, 0, speed);
         REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
         std::this_thread::sleep_for(500ms);
-        auto const silent = [&] { return t.rig.played->blocks() - t.rig.played->soundBlocks(); };
+        auto const silent = [&] { return t.rig.played->silentBlocks(); };
         auto const before = silent();
         int changes = 0;
         bool late = t.behind() != 0;
@@ -1989,7 +1995,7 @@ TEST_CASE("the frame after a jump to the source's newest picture has its sound; 
     out.start();
     REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
     std::this_thread::sleep_for(500ms);
-    auto const silent = [&] { return rig.played->blocks() - rig.played->soundBlocks(); };
+    auto const silent = [&] { return rig.played->silentBlocks(); };
     auto const before = silent();
     for (int i = 0; i < 6; ++i)
     {
