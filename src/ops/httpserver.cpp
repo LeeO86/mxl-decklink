@@ -68,7 +68,7 @@ namespace mxldl::ops
             _listenFd = -1;
             throw std::runtime_error("bind(" + std::to_string(_port) + ") failed: " + std::string(std::strerror(errno)));
         }
-        if (::listen(_listenFd, 16) != 0)
+        if (::listen(_listenFd, SOMAXCONN) != 0)
         {
             ::close(_listenFd);
             _listenFd = -1;

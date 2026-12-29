@@ -21,6 +21,7 @@ Other changes:
 - A `domain_def.json` with its id in capital letters is the same domain.
 - Two channels with the same label: warning in the log (`channel_label_duplicate`) and on the dashboard.
 - A supervisor thread of a channel that hangs for 60 s, for example in the driver, is logged (`channel_supervisor_hangs`) and makes the channel `degraded`. `/livez` stays 200.
+- A burst of more than 16 connections to the web port no longer costs a client, `/livez` included, one second: the queue for new connections is longer.
 - An output whose source is missing or has the wrong format still looks for it every second, but logs the reason once, again when it changes, and once a minute. It wrote several lines per second.
 - New metrics: `mxl_decklink_sender_enabled{sender}` (`video`, `audio0`, ..., `anc`) and `mxl_decklink_input_missing_samples_total{input}`, the samples per channel that an output played as silence or skipped because its audio flow did not have them in time. `mxl_decklink_active_video_flow_id` of a switched-off sender is 0.
 - The image has a list of everything it ships and the licence texts below `/usr/share/doc`; the list is also `THIRD_PARTY_LICENSES.md`.
