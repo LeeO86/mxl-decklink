@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "channel/state.hpp"
+#include "channel/supervisor_watch.hpp"
 #include "config/config.hpp"
 #include "decklink/device.hpp"
 #include "mxlbridge/ancwriter.hpp"
@@ -167,6 +168,7 @@ namespace mxldl::channel
 
         std::function<void(int, RuntimeFlows const&)> _runtimeFlows;
         std::thread _supervisor;
+        SupervisorWatch _supervisorWatch;
         util::Heartbeat _callbackHeartbeat;
         std::atomic<bool> _running{false};
         std::atomic<bool> _streamingUp{false};

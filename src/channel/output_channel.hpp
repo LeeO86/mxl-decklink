@@ -14,6 +14,7 @@
 
 #include "channel/reopen_schedule.hpp"
 #include "channel/state.hpp"
+#include "channel/supervisor_watch.hpp"
 #include "config/config.hpp"
 #include "decklink/device.hpp"
 #include "mxlbridge/audioreader.hpp"
@@ -229,6 +230,7 @@ namespace mxldl::channel
         std::uint64_t _recentWindowStart = 0;
 
         std::thread _supervisor;
+        SupervisorWatch _supervisorWatch;
         util::Heartbeat _videoCallbackHeartbeat;
         util::Heartbeat _audioCallbackHeartbeat;
         std::atomic<bool> _running{false};
@@ -246,6 +248,7 @@ namespace mxldl::channel
         std::map<std::uint64_t, std::uint64_t> _reopenedFiles; // inode, steady ns of the last re-open; supervisor thread only
 
         // followLiveFlows(), supervisor thread only.
+        std::atomic<bool> _sourceTrouble{false}; // set by the callbacks: a flow stalls or is invalid
         std::uint64_t _nextLookNs = 0;
         std::map<std::pair<std::string, std::string>, std::string> _foundPaths; // by domain id and flow id
 

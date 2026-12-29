@@ -550,6 +550,31 @@ TEST_CASE("/livez names a thread that did not move for 10 s, never a channel who
     bench.input.hang = false;
 }
 
+TEST_CASE("a supervisor that hangs in the card makes its channel degraded until it goes on")
+{
+    Bench bench("auto");
+    bench.channels->startAll();
+    REQUIRE(within(5s, [&] { return bench.written(bench.video()); }));
+    auto const state = [&] {
+        (void)bench.channels->housekeeping();
+        return bench.channels->channels()[0].state;
+    };
+    CHECK(state() == channel::State::Healthy);
+    auto const before = channel::SupervisorWatch::limit.exchange(2s);
+    bench.input.hang = true;
+    bench.input.announceChange = true;
+    std::this_thread::sleep_for(2500ms);
+    (void)state();
+    for (int i = 0; i < 10; ++i)
+    {
+        std::this_thread::sleep_for(50ms); // frames still come
+        CHECK(state() == channel::State::Degraded);
+    }
+    channel::SupervisorWatch::limit = before;
+    bench.input.hang = false;
+    CHECK(within(8s, [&] { return state() == channel::State::Healthy && bench.written(bench.channels->channels()[0].activeVideoFlowId); }));
+}
+
 TEST_CASE("/livez answers while a card stops slowly and /readyz waits for it")
 {
     Bench bench("HD720p50");

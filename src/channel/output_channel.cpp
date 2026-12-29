@@ -263,6 +263,11 @@ namespace mxldl::channel
                 return;
             }
 
+            if (_supervisorWatch.moved())
+            {
+                log::info("channel_supervisor_goes_on", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}});
+                updateRunningState();
+            }
             followLiveFlows();
             if (!_streamingUp.load())
             {
@@ -1456,16 +1461,22 @@ namespace mxldl::channel
         };
         if (_streamingUp.load())
         {
-            std::lock_guard const lock{_callbackMutex};
-            if (_videoStalled || _videoFlowInvalid)
+            // The callback lock only with a reason: a callback could wait for it.
+            if (_sourceTrouble.exchange(false))
             {
-                want(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId);
-            }
-            for (auto const& af : _audioFlows)
-            {
-                if (af.stalled || af.flowInvalid)
+                std::lock_guard const lock{_callbackMutex};
+                if (_videoStalled || _videoFlowInvalid)
                 {
-                    want(af.cfg.readerDomainPath, af.cfg.readerDomainId, af.cfg.flowId);
+                    _sourceTrouble.store(true);
+                    want(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId);
+                }
+                for (auto const& af : _audioFlows)
+                {
+                    if (af.stalled || af.flowInvalid)
+                    {
+                        _sourceTrouble.store(true);
+                        want(af.cfg.readerDomainPath, af.cfg.readerDomainId, af.cfg.flowId);
+                    }
                 }
             }
         }
@@ -1549,6 +1560,7 @@ namespace mxldl::channel
             return;
         }
         _videoFlowInvalid = true;
+        _sourceTrouble.store(true);
         if (_sync)
         {
             _sync->removeReader(_videoReader->handle());
@@ -1570,6 +1582,7 @@ namespace mxldl::channel
             if (af.reader && !af.flowInvalid && af.cfg.flowId == flowId)
             {
                 af.flowInvalid = true;
+                _sourceTrouble.store(true);
                 af.stalled = false;
                 if (_sync)
                 {
@@ -1847,7 +1860,7 @@ namespace mxldl::channel
         {
             return;
         }
-        setState(_reopenDegraded || _stallDegraded || _lateDegraded ? State::Degraded : State::Healthy);
+        setState(_supervisorWatch.found() || _reopenDegraded || _stallDegraded || _lateDegraded ? State::Degraded : State::Healthy);
     }
 
     void OutputChannel::setVideoStalled(bool stalled)
@@ -1857,6 +1870,7 @@ namespace mxldl::channel
             return;
         }
         _videoStalled = stalled;
+        _sourceTrouble.store(true);
         _videoStallHead = stalled ? _videoReader->headIndex() : 0;
         if (_sync)
         {
@@ -1899,6 +1913,7 @@ namespace mxldl::channel
             if (af.reader && !af.flowInvalid && af.reader->handle() == handle)
             {
                 af.stalled = stalled;
+                _sourceTrouble.store(true);
                 af.stallHead = head;
             }
         }
@@ -2262,6 +2277,21 @@ namespace mxldl::channel
 
     void OutputChannel::housekeeping()
     {
+        bool const known = _supervisorWatch.found();
+        if (_supervisorWatch.hangs())
+        {
+            if (!known)
+            {
+                log::error("channel_supervisor_hangs",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"details", "a call, for example of the driver, does not return: no start, format change or switch until it does"},
+                    });
+                setState(State::Degraded);
+            }
+            return;
+        }
         if (!_streamingUp.load() || !_playback)
         {
             return;
