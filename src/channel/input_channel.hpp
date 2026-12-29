@@ -167,7 +167,6 @@ namespace mxldl::channel
 
         std::function<void(int, RuntimeFlows const&)> _runtimeFlows;
         std::thread _supervisor;
-        util::Heartbeat _heartbeat; // of the supervisor
         util::Heartbeat _callbackHeartbeat;
         std::atomic<bool> _running{false};
         std::atomic<bool> _streamingUp{false};

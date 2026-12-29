@@ -42,7 +42,7 @@ namespace
         std::atomic<std::uint64_t> frames{0}; // delivered
         std::atomic<std::int64_t> longestCallbackNs{0};
         std::atomic<bool> announceChange{false}; // report the mode again as a new one
-        std::atomic<bool> hangInModeChange{false};
+        std::atomic<bool> hang{false}; // the card does not come back from an open or a mode change
     };
 
     /// Delivers one frame per frame period with 960 samples whose value counts
@@ -61,6 +61,7 @@ namespace
         {
             _params = params;
             _callbacks = std::move(callbacks);
+            waitWhileHanging();
             return std::nullopt;
         }
         std::optional<std::string> start() override
@@ -80,10 +81,7 @@ namespace
         void resetStreams() override {}
         std::optional<std::string> changeMode(config::VideoMode const&) override
         {
-            while (_input.hangInModeChange)
-            {
-                std::this_thread::sleep_for(10ms);
-            }
+            waitWhileHanging();
             return std::nullopt;
         }
         void disable() override
@@ -100,6 +98,14 @@ namespace
         }
 
     private:
+        void waitWhileHanging()
+        {
+            while (_input.hang)
+            {
+                std::this_thread::sleep_for(10ms);
+            }
+        }
+
         void run()
         {
             auto const& mode = _params.mode;
@@ -503,26 +509,35 @@ TEST_CASE("a sender that cannot be opened is tried again and does not hold up th
     CHECK(bench.input.opens == 1);
 }
 
-TEST_CASE("/livez names a thread that did not move for 10 s, and only that")
+TEST_CASE("/livez names a thread that did not move for 10 s, never a channel whose card is slow")
 {
     Bench bench("auto");
     config::Config const cfg;
     ops::HealthService health(cfg, *bench.channels, bench.metrics);
+    // A slow card: a start and a format change of 11 s each are normal work.
+    bench.input.hang = true;
     bench.channels->startAll();
+    std::this_thread::sleep_for(11s);
+    CHECK(health.livez().status == 200);
+    bench.input.hang = false;
     REQUIRE(within(5s, [&] { return bench.written(bench.video()); }));
     util::Heartbeat atRest("at rest");
     atRest.beat();
     atRest.rest();
     CHECK(util::Heartbeat::stalled(1s).empty());
 
-    bench.input.hangInModeChange = true;
+    bench.input.hang = true;
     bench.input.announceChange = true;
+    util::Heartbeat hung("a callback that hangs");
     std::this_thread::sleep_for(8s);
-    CHECK(health.livez().status == 200);
+    hung.beat();
     std::this_thread::sleep_for(3s);
+    CHECK(health.livez().status == 200);
+    std::this_thread::sleep_for(8s);
     auto const answer = health.livez();
     CHECK(answer.status == 503);
-    CHECK(answer.body == "stalled for 10 s: input channel 0\n");
-    bench.input.hangInModeChange = false;
-    CHECK(within(2s, [&] { return health.livez().status == 200; }));
+    CHECK(answer.body == "stalled for 10 s: a callback that hangs\n");
+    hung.rest();
+    CHECK(health.livez().status == 200);
+    bench.input.hang = false;
 }
