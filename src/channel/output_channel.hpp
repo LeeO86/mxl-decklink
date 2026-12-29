@@ -66,6 +66,20 @@ namespace mxldl::channel
             std::uint64_t stallHead = 0; // head index when the stall began
             std::uint64_t lastHead = 0; // head index last seen
             std::uint64_t headChangeNs = 0; // steady ns when lastHead last changed
+            std::uint64_t writeStep = 0; // samples the source writes at a time (as seen); 0 = not seen yet
+            // Audio that comes too late for the history plays `behind`
+            // samples after its picture (§2.4 lip sync); 0 = in sync.
+            std::uint64_t behind = 0;
+            bool late = false; // the last read: a live flow had not written the block
+            bool behindLogged = false;
+            // Highest values of this window and the one before, in samples:
+            // the newest sample behind the newest picture, and the block to
+            // play ahead of the newest sample.
+            std::uint64_t windowStartNs = 0;
+            std::uint64_t lagPeak = 0;
+            std::uint64_t lastLagPeak = 0;
+            std::uint64_t needPeak = 0;
+            ops::Gauge* behindGauge = nullptr; // null when flow UUID is nil
             mxlFlowConfigInfo config{}; // at bring-up
             std::uint64_t silentSamples = 0; // of silence played since the last block that was read
             ops::Counter* missingSamples = nullptr; // null when flow UUID is nil
@@ -92,7 +106,6 @@ namespace mxldl::channel
         [[nodiscard]] bool waitForShowableGrain();
         void tearDownStreaming();
         void onFrameCompleted(std::uint64_t frameId, dl::CompletionResult result);
-        void onRenderAudio(bool preroll);
         /// Counts what a flow did not give for the block that is played now:
         /// silence, and samples the read position jumped over (the silence
         /// played for them before is not counted twice).
@@ -100,6 +113,35 @@ namespace mxldl::channel
         /// Reads grain `grainIndex` (waiting at most `waitNs`) and schedules
         /// it, or repeats the last frame.
         bool scheduleGrain(std::uint64_t grainIndex, std::uint64_t waitNs);
+        /// Reads the audio block of frame `frame` into the scratch, silent
+        /// where there is none. False when a live flow has not written it
+        /// within `waitNs`.
+        bool readAudio(std::uint64_t frame, std::uint64_t waitNs);
+        /// Hands that block to the card at stream frame `streamFrame`.
+        void scheduleAudio(std::uint64_t frame, std::uint64_t streamFrame);
+        /// Notes the newest sample of a flow, how much it writes at a time
+        /// and how far it is behind the picture.
+        void noteAudio(AudioFlowReader& flow, std::uint64_t nowNs) const;
+        /// The flow wrote lately, for how it writes: its lag counts.
+        [[nodiscard]] bool audioWriting(AudioFlowReader const& flow, std::uint64_t nowNs) const;
+        /// No new sample for longer than the source's own pauses.
+        [[nodiscard]] bool audioStopped(AudioFlowReader const& flow, std::uint64_t nowNs) const;
+        /// Takes a reader into the sync group or out of it.
+        void setAudioInGroup(mxlFlowReader reader, bool in);
+        /// Every 2 s, for a flow that plays late: back into sync when it
+        /// comes in time again, or closer when it comes earlier.
+        void checkAudioBehind(std::size_t slot, std::uint64_t nowNs);
+        /// Plays the flow of `slot` (and slots with the same flow) `samples`
+        /// after its picture; 0 = in sync.
+        void setAudioBehind(std::size_t slot, std::uint64_t samples);
+        /// The distance at which the flow has the block that ends at
+        /// `blockEnd`, see wholeFramesBehind().
+        [[nodiscard]] std::uint64_t reachableBehind(AudioFlowReader const& flow, std::uint64_t blockEnd) const;
+        /// `need` samples plus half a frame in reserve, in whole frames.
+        [[nodiscard]] std::uint64_t wholeFramesBehind(std::uint64_t need) const;
+        /// `videoHead`, less the frames that the audio flows in sync are
+        /// behind it.
+        [[nodiscard]] std::uint64_t readableHead(std::uint64_t videoHead) const;
         /// How long a read may still wait (_callbackMutex held).
         [[nodiscard]] std::uint64_t readBudgetNs() const;
         void prerollResetRequested();
@@ -200,6 +242,15 @@ namespace mxldl::channel
         /// Held by each DeckLink callback for its whole run; teardown takes it
         /// after stopping playback, before it frees the group and readers.
         std::mutex _callbackMutex;
+        /// Held while waiting for _callbackMutex: callbacks that wait for
+        /// their audio follow each other at once, and the supervisor would
+        /// not get the lock for seconds.
+        std::mutex _callbackQueue;
+        [[nodiscard]] std::unique_lock<std::mutex> lockCallbacks()
+        {
+            std::lock_guard const turn{_callbackQueue};
+            return std::unique_lock{_callbackMutex};
+        }
         std::uint64_t _nextGrainIndex = 0;
         std::uint64_t _scheduledFrames = 0;
         std::uint64_t _frameWaitNs = 0; // longest read wait in a completion callback
@@ -215,14 +266,14 @@ namespace mxldl::channel
         // Int16 uses a parallel buffer to avoid misaligned casts).
         std::vector<std::int32_t> _audioScratchInt32;
         std::vector<std::int16_t> _audioScratchInt16;
-        // Audio read position in frames: the block played last ends at the
-        // TAI start of frame _audioEndFrame (sample index
-        // util::audioSampleIndexOfFrame). Each audio callback plays the next
-        // frame's block, so the sample index stays on the TAI grid also when
-        // a frame has no whole number of samples (29.97, 59.94).
-        std::uint64_t _audioEndFrame = 0;
+        // The audio of a frame goes to the card with the frame (scheduleAudio):
+        // the block of its grain, at the frame's stream time.
+        std::uint64_t _audioGrain = 0; // grain whose block was scheduled last
+        std::int64_t _audioStreamEnd = 0; // stream sample after that block
+        std::uint64_t _audioMaxLag = 0; // frames: audio further behind its picture is not waited for
+        bool _audioScheduleFailed = false; // logged once per bring-up
         std::uint64_t _audioPlayedEnd = 0; // sample index after the block played last; 0 = none yet
-        std::vector<bool> _audioRead; // per flow: the block of this callback was read
+        std::vector<bool> _audioRead; // per flow: the block of this frame was read
         std::size_t _maxSamplesPerFrame = 0; // largest block (ceil(48000 / frame rate))
 
         // Late/drop rate tracking for preroll reset (§2.4).
@@ -232,7 +283,6 @@ namespace mxldl::channel
         std::thread _supervisor;
         SupervisorWatch _supervisorWatch;
         util::Heartbeat _videoCallbackHeartbeat;
-        util::Heartbeat _audioCallbackHeartbeat;
         std::atomic<bool> _running{false};
         std::atomic<bool> _streamingUp{false};
 
@@ -317,6 +367,8 @@ namespace mxldl::channel
         ops::Counter* _stallsVideo = nullptr;
         ops::Counter* _stallsAudio = nullptr;
         std::vector<ops::Counter*> _missingSamples; // as ChannelConfig::audioFlows
+        std::vector<ops::Gauge*> _audioBehind; // the same
+        ops::Counter* _audioNotTaken = nullptr;
         ops::Gauge* _stateGauge = nullptr;
         ops::Gauge* _realtimeActive = nullptr;
         ops::Gauge* _bufferedVideoGauge = nullptr;

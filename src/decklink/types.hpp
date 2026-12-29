@@ -66,8 +66,6 @@ namespace mxldl::dl
         /// ScheduledFrameCompleted equivalent; frameId identifies the frame
         /// handed to scheduleFrame().
         std::function<void(std::uint64_t frameId, CompletionResult result)> onFrameCompleted;
-        /// RenderAudioSamples equivalent: pull more audio.
-        std::function<void(bool preroll)> onRenderAudio;
         std::function<void()> onPlaybackStopped;
     };
 

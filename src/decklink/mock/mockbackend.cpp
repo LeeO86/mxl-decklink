@@ -478,18 +478,15 @@ namespace mxldl::dl
                 return id;
             }
 
-            std::optional<std::string> scheduleAudio(void const* /*pcm*/, std::uint32_t sampleFrames) override
+            std::optional<std::string> scheduleAudio(void const* /*pcm*/, std::uint32_t sampleFrames, std::int64_t /*streamSample*/, std::uint32_t& taken) override
             {
+                taken = sampleFrames;
                 _bufferedAudio.fetch_add(sampleFrames);
                 return std::nullopt;
             }
 
             std::optional<std::string> beginAudioPreroll() override
             {
-                if (_params.audioEnable && _callbacks.onRenderAudio)
-                {
-                    _callbacks.onRenderAudio(true);
-                }
                 return std::nullopt;
             }
 
@@ -583,10 +580,6 @@ namespace mxldl::dl
                     }
                     auto const buffered = _bufferedAudio.load();
                     _bufferedAudio.store(buffered > samplesPerFrame ? static_cast<std::uint32_t>(buffered - samplesPerFrame) : 0U);
-                    if (_params.audioEnable && _callbacks.onRenderAudio)
-                    {
-                        _callbacks.onRenderAudio(false);
-                    }
                 }
             }
 
