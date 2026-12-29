@@ -302,7 +302,11 @@ namespace mxldl::ops
         else
         {
             {
-                std::lock_guard const lock{_handlerMu}; // only the handler; reading and sending run unlocked
+                std::unique_lock lock{_handlerMu, std::defer_lock}; // only the handler; reading and sending run unlocked
+                if (req.path != "/livez")
+                {
+                    lock.lock(); // the others may wait for a channel that starts or stops
+                }
                 resp = _handler(req);
             }
             if (req.method == "HEAD")
