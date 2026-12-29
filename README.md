@@ -354,7 +354,9 @@ The build always contains a deterministic **mock DeckLink backend**
 (`MXL_DECKLINK_BACKEND=mock`): a software card with SMPTE-style bars, a frame
 counter band, a 1 kHz tone, an ANC test packet, TAI-paced callbacks, and
 scriptable fault injection (`MOCK_SIGNAL_LOSS_AFTER_FRAMES`,
-`MOCK_FORMAT_CHANGE_AFTER_FRAMES`, `MOCK_SUBDEVICE_COUNT`). This drives the
+`MOCK_FORMAT_CHANGE_AFTER_FRAMES`, `MOCK_SUBDEVICE_COUNT`, and
+`MOCK_SOURCE_PPB` with `MOCK_SOURCE_PHASE_US` and `MOCK_TIMESTAMP_JITTER_US`
+for a source with its own clock). This drives the
 identical channel/MXL code paths as real hardware. In interlaced modes the
 counter band of the odd lines is mid grey, so the two fields of a frame can be
 told apart. `MOCK_PLAYBACK_FRAME_FILE=<path>` makes the mock output

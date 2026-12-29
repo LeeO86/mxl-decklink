@@ -27,6 +27,10 @@ namespace mxldl::channel
             return kBackoffMs[attempt < n ? attempt : n - 1];
         }
 
+        // 100 ms, in samples: audio that is further from its picture moves at
+        // once, and without silence for the gap.
+        constexpr std::uint64_t kMaxAudioGap = 4800;
+
         // §3.8: grace period so readers can consume the last valid grain.
         constexpr auto kFormatChangeGrace = std::chrono::seconds(5);
 
@@ -74,6 +78,14 @@ namespace mxldl::channel
         _callbackDuration =
             &metrics.histogram("mxl_decklink_callback_duration_seconds", "DeckLink callback duration", ops::Registry::latencyBuckets(), labels);
 
+        auto const slips = [&](std::string const& kind) {
+            auto slipLabels = labels;
+            slipLabels.emplace_back("kind", kind);
+            return &metrics.counter("mxl_decklink_input_frame_slips_total",
+                "Times the frame count moved against the host clock: a frame dropped or grains skipped", slipLabels);
+        };
+        _slipsDropped = slips("dropped");
+        _slipsSkipped = slips("skipped");
         auto const senderGauge = [&](std::string const& sender) {
             auto senderLabels = labels;
             senderLabels.emplace_back("sender", sender);
@@ -305,6 +317,7 @@ namespace mxldl::channel
                 }
             }
 
+            _timelineValid.store(false);
             if (auto const err = _capture->start())
             {
                 log::error("capture_start_failed", {{"channel_index", _cfg.index}, {"details", *err}});
@@ -314,7 +327,6 @@ namespace mxldl::channel
                 return false;
             }
 
-            _audioIndexValid = false;
             _streamingUp.store(true);
             _status.flowsReady.store(true);
             setState(State::Healthy);
@@ -572,7 +584,7 @@ namespace mxldl::channel
         if (_signalLossSinceTai.exchange(0) != 0)
         {
             log::info("signal_restored", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}});
-            _audioIndexValid = false;
+            _timelineValid.store(false);
         }
         _status.signalLocked.store(true);
         if (_status.state.load() == State::Degraded && !_supervisorWatch.found())
@@ -591,25 +603,31 @@ namespace mxldl::channel
         // Interlaced (util/interlace.hpp): frame k from the frame's start
         // time at the frame rate (the frame arrives one frame period after it
         // started); its first field goes to grain 2k, the second to 2k + 1.
-        // Progressive: the grain of the arrival time, as before.
+        // Progressive: the grain of the arrival time.
         bool const fields = _currentMode.interlaced;
         mxlRational const frameRate{_currentMode.rateNumerator, _currentMode.rateDenominator};
-        std::uint64_t grainIndex = 0; // interlaced: the first field's grain
-        if (fields)
+        if (!_timelineValid.exchange(true))
         {
-            grainIndex = util::firstFieldGrainIndex(frameRate, tai);
+            _frameClock.reset();
+            _audioIndexValid = false;
         }
-        else
+        auto const step = _frameClock.next(frameRate, fields ? util::interlacedFrameStart(frameRate, tai) : tai);
+        if (step.slip != 0)
         {
-            mxlRational rate = frameRate;
-            if (_videoWriter)
-            {
-                rate = _videoWriter->grainRate();
-            }
-            grainIndex = ::mxlTimestampToIndex(&rate, tai);
+            countSlip(step.slip, tai);
         }
+        // The last index again: its grain and ANC stay, this picture goes.
+        bool const dropPicture = step.slip == -1;
+        std::uint64_t const grainIndex = fields ? 2 * step.index : step.index; // interlaced: the first field's grain
 
-        if (!_videoWriter)
+        if (dropPicture)
+        {
+            _framesTotal->inc();
+            _status.framesTotal.fetch_add(1);
+            _framesDropped->inc();
+            _status.framesDropped.fetch_add(1);
+        }
+        else if (!_videoWriter)
         {
             _framesTotal->inc();
             _status.framesTotal.fetch_add(1);
@@ -671,37 +689,38 @@ namespace mxldl::channel
         // that is switched on again goes on at the same position.
         if (audio != nullptr && !_audioFlows.empty())
         {
-            mxlRational const audioRate{48000, 1};
-            auto const nowEnd = ::mxlTimestampToIndex(&audioRate, tai);
+            // The samples are counted; where they belong comes from the index
+            // of their picture (§3.4). One late timestamp changes nothing.
+            auto const pictureEnd = static_cast<std::int64_t>(util::audioSampleIndexOfFrame(frameRate, step.index));
             if (!_audioIndexValid)
             {
-                _nextAudioEndIndex = nowEnd;
+                mxlRational const audioRate{48000, 1};
+                _nextAudioEndIndex = ::mxlTimestampToIndex(&audioRate, tai);
+                _audioOffset = static_cast<std::int64_t>(_nextAudioEndIndex) - pictureEnd;
+                _audioOffFrames = 0;
+                _audioSurplus = 0;
                 _audioIndexValid = true;
             }
             else
             {
                 _nextAudioEndIndex += audio->sampleFrames;
-                // Resync when drift against the TAI grid exceeds 100 ms
-                // (§3.4: no rate compensation, but discontinuities must heal).
-                auto const drift = _nextAudioEndIndex > nowEnd ? _nextAudioEndIndex - nowEnd : nowEnd - _nextAudioEndIndex;
-                if (drift > 4800)
-                {
-                    log::warn("audio_index_resync",
-                        {
-                            {"channel_index", _cfg.index},
-                            {"drift_samples", drift},
-                        });
-                    _nextAudioEndIndex = nowEnd;
-                }
+                keepAudioWithPicture(static_cast<std::uint64_t>(pictureEnd + _audioOffset), frameRate, audio->sampleFrames);
             }
+            // Samples that are too many are left out at the start of a packet.
+            auto const leftOut = std::min<std::size_t>(_audioSurplus, audio->sampleFrames);
+            _audioSurplus -= leftOut;
+            _nextAudioEndIndex -= leftOut;
+            auto const samples = audio->sampleFrames - leftOut;
             auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
+            auto const sampleBytes = _cfg.audioSampleType == config::AudioSampleType::Int32 ? sizeof(std::int32_t) : sizeof(std::int16_t);
+            auto const* const pcm = static_cast<std::uint8_t const*>(audio->bytes) + leftOut * deckChannels * sampleBytes;
             for (auto& afw : _audioFlows)
             {
-                if (!afw.writer)
+                if (!afw.writer || samples == 0)
                 {
                     continue;
                 }
-                auto const audioStatus = afw.writer->writeSamples(_nextAudioEndIndex, audio->bytes, audio->sampleFrames, deckChannels,
+                auto const audioStatus = afw.writer->writeSamples(_nextAudioEndIndex, pcm, samples, deckChannels,
                     afw.cfg.deckLinkChannels, _cfg.audioSampleType);
                 if (audioStatus != MXL_STATUS_OK)
                 {
@@ -719,7 +738,7 @@ namespace mxldl::channel
         // Interlaced: each field's packets at its field's grain, RFC 8331 F
         // = field 1 / field 2 (when only one field has packets, the other
         // gets an empty grain; a frame without packets writes none).
-        if (_cfg.ancEnable && _ancWriter && !video.ancPackets.empty())
+        if (!dropPicture && _cfg.ancEnable && _ancWriter && !video.ancPackets.empty())
         {
             auto writeAnc = [this](std::uint64_t index, std::vector<util::AncPacket> const& packets, std::uint8_t field) {
                 auto const ancStatus = _ancWriter->writePackets(index, packets, field);
@@ -745,6 +764,76 @@ namespace mxldl::channel
         }
 
         _callbackDuration->observe(static_cast<double>(util::taiNowNs() - callbackStart) / 1e9);
+    }
+
+    void InputChannel::countSlip(std::int64_t slip, std::uint64_t tai)
+    {
+        (slip > 0 ? _slipsSkipped : _slipsDropped)->inc();
+        // One line, then at most one a minute: a card that loses frames all
+        // the time must not fill the log.
+        if (_slipLogTai != 0 && tai >= _slipLogTai && tai - _slipLogTai < 60'000'000'000ULL)
+        {
+            ++_slipsNotLogged;
+            return;
+        }
+        log::warn("input_frame_slip",
+            {
+                {"channel_index", _cfg.index},
+                {"channel_label", _cfg.label},
+                {"frames", slip},
+                {"not_logged_before", _slipsNotLogged},
+                {"details", slip > 0 ? "the source is slower than the host clock, or frames were lost: grains skipped"
+                                     : "the source is faster than the host clock: a frame was dropped"},
+            });
+        _slipLogTai = tai;
+        _slipsNotLogged = 0;
+    }
+
+    void InputChannel::keepAudioWithPicture(std::uint64_t wanted, mxlRational const& frameRate, std::size_t packetSamples)
+    {
+        auto const off = static_cast<std::int64_t>(_nextAudioEndIndex - wanted) - static_cast<std::int64_t>(_audioSurplus);
+        auto const distance = static_cast<std::uint64_t>(std::abs(off));
+        if (distance <= util::maxAudioSamplesPerFrame(frameRate) / 2)
+        {
+            _audioOffFrames = 0;
+            return;
+        }
+        // Off for a second: it does not come back by itself (a frame slip, or
+        // a picture and its audio were lost). More than 100 ms: at once.
+        if (distance <= kMaxAudioGap && ++_audioOffFrames < frameRate.numerator / frameRate.denominator)
+        {
+            return;
+        }
+        log::info("audio_moved_to_picture", {{"channel_index", _cfg.index}, {"samples", -off}});
+        _audioOffFrames = 0;
+        if (distance > kMaxAudioGap)
+        {
+            _audioSurplus = 0;
+            _nextAudioEndIndex = wanted;
+        }
+        else if (off > 0)
+        {
+            _audioSurplus += distance;
+        }
+        else
+        {
+            writeSilence(_nextAudioEndIndex - packetSamples + distance, distance);
+            _nextAudioEndIndex += distance;
+        }
+    }
+
+    void InputChannel::writeSilence(std::uint64_t endIndex, std::size_t samples)
+    {
+        // Without it a reader gets what the ring still holds of the last round.
+        auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
+        std::vector<std::int32_t> const silence(samples * deckChannels, 0);
+        for (auto& afw : _audioFlows)
+        {
+            if (afw.writer)
+            {
+                (void)afw.writer->writeSamples(endIndex, silence.data(), samples, deckChannels, afw.cfg.deckLinkChannels, config::AudioSampleType::Int32);
+            }
+        }
     }
 
     void InputChannel::handleFormatChange(dl::FormatChange const& fc)
@@ -810,6 +899,7 @@ namespace mxldl::channel
         }
         auto const newAncId = _cfg.ancFlowId ? std::make_optional(util::deriveUuid(*_cfg.ancFlowId, signature)) : std::nullopt;
 
+        _timelineValid.store(false); // before the callback writes again
         try
         {
             createWriters(fc.newMode, newVideoId, newAudioIds, newAncId);
@@ -821,7 +911,6 @@ namespace mxldl::channel
             return;
         }
 
-        _audioIndexValid = false;
         _status.setActiveVideoFlowId(newVideoId.toString());
 
         if (_runtimeFlows)

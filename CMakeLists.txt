@@ -209,6 +209,7 @@ if(MXL_DECKLINK_BUILD_TESTS)
         tests/unit/test_flow_reopen.cpp
         tests/unit/test_interlace.cpp
         tests/unit/test_senders.cpp
+        tests/unit/test_frameclock.cpp
         tests/unit/test_json.cpp
         tests/unit/test_httpserver.cpp
     )
