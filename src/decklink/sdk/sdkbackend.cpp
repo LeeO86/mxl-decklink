@@ -470,7 +470,7 @@ namespace mxldl::dl
                 if (params.audioEnable)
                 {
                     hr = _output->EnableAudioOutput(bmdAudioSampleRate48kHz, toBmdSampleType(params.audioSampleType),
-                        static_cast<uint32_t>(params.audioChannelCount), bmdAudioOutputStreamContinuous);
+                        static_cast<uint32_t>(params.audioChannelCount), bmdAudioOutputStreamTimestamped);
                     if (hr != S_OK)
                     {
                         _output->DisableVideoOutput();
@@ -520,14 +520,18 @@ namespace mxldl::dl
                 return frameId;
             }
 
-            std::optional<std::string> scheduleAudio(void const* interleavedPcm, std::uint32_t sampleFrames) override
+            std::optional<std::string> scheduleAudio(void const* interleavedPcm, std::uint32_t sampleFrames, std::int64_t streamSample) override
             {
                 uint32_t written = 0;
                 auto const hr =
-                    _output->ScheduleAudioSamples(const_cast<void*>(interleavedPcm), sampleFrames, 0, 0, &written);
+                    _output->ScheduleAudioSamples(const_cast<void*>(interleavedPcm), sampleFrames, streamSample, bmdAudioSampleRate48kHz, &written);
                 if (hr != S_OK)
                 {
                     return hresultMessage("ScheduleAudioSamples", hr);
+                }
+                if (written < sampleFrames)
+                {
+                    return "ScheduleAudioSamples took " + std::to_string(written) + " of " + std::to_string(sampleFrames) + " samples";
                 }
                 return std::nullopt;
             }
@@ -675,12 +679,10 @@ namespace mxldl::dl
             }
 
             // --- IDeckLinkAudioOutputCallback -----------------------------
-            HRESULT RenderAudioSamples(bool preroll) override
+            // Called 50 times a second at any frame rate: not used, each
+            // frame's audio is scheduled with the frame.
+            HRESULT RenderAudioSamples(bool /*preroll*/) override
             {
-                if (_callbacks.onRenderAudio)
-                {
-                    _callbacks.onRenderAudio(preroll);
-                }
                 return S_OK;
             }
 

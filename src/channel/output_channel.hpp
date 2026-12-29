@@ -92,7 +92,6 @@ namespace mxldl::channel
         [[nodiscard]] bool waitForShowableGrain();
         void tearDownStreaming();
         void onFrameCompleted(std::uint64_t frameId, dl::CompletionResult result);
-        void onRenderAudio(bool preroll);
         /// Counts what a flow did not give for the block that is played now:
         /// silence, and samples the read position jumped over (the silence
         /// played for them before is not counted twice).
@@ -100,6 +99,17 @@ namespace mxldl::channel
         /// Reads grain `grainIndex` (waiting at most `waitNs`) and schedules
         /// it, or repeats the last frame.
         bool scheduleGrain(std::uint64_t grainIndex, std::uint64_t waitNs);
+        /// Reads the audio block of frame `frame` into the scratch, silent
+        /// where there is none. False when a live flow has not written it
+        /// within `waitNs`.
+        bool readAudio(std::uint64_t frame, std::uint64_t waitNs);
+        /// Hands that block to the card at stream frame `streamFrame`.
+        void scheduleAudio(std::uint64_t frame, std::uint64_t streamFrame);
+        /// How many frames `flow` is behind the video.
+        [[nodiscard]] std::uint64_t audioLag(AudioFlowReader const& flow, std::uint64_t videoHead) const;
+        /// `videoHead`, or the frame a live audio flow has got to when that
+        /// is behind it by at most _audioMaxLag frames.
+        [[nodiscard]] std::uint64_t readableHead(std::uint64_t videoHead) const;
         /// How long a read may still wait (_callbackMutex held).
         [[nodiscard]] std::uint64_t readBudgetNs() const;
         void prerollResetRequested();
@@ -200,6 +210,15 @@ namespace mxldl::channel
         /// Held by each DeckLink callback for its whole run; teardown takes it
         /// after stopping playback, before it frees the group and readers.
         std::mutex _callbackMutex;
+        /// Held while waiting for _callbackMutex: callbacks that wait for
+        /// their audio follow each other at once, and the supervisor would
+        /// not get the lock for seconds.
+        std::mutex _callbackQueue;
+        [[nodiscard]] std::unique_lock<std::mutex> lockCallbacks()
+        {
+            std::lock_guard const turn{_callbackQueue};
+            return std::unique_lock{_callbackMutex};
+        }
         std::uint64_t _nextGrainIndex = 0;
         std::uint64_t _scheduledFrames = 0;
         std::uint64_t _frameWaitNs = 0; // longest read wait in a completion callback
@@ -215,14 +234,15 @@ namespace mxldl::channel
         // Int16 uses a parallel buffer to avoid misaligned casts).
         std::vector<std::int32_t> _audioScratchInt32;
         std::vector<std::int16_t> _audioScratchInt16;
-        // Audio read position in frames: the block played last ends at the
-        // TAI start of frame _audioEndFrame (sample index
-        // util::audioSampleIndexOfFrame). Each audio callback plays the next
-        // frame's block, so the sample index stays on the TAI grid also when
-        // a frame has no whole number of samples (29.97, 59.94).
-        std::uint64_t _audioEndFrame = 0;
+        // The audio of a frame goes to the card with the frame (scheduleAudio):
+        // the block of its grain, at the frame's stream time.
+        std::uint64_t _audioGrain = 0; // grain whose block was scheduled last
+        std::int64_t _audioStreamEnd = 0; // stream sample after that block
+        std::uint64_t _audioMaxLag = 0; // frames: audio further behind its picture is not waited for
+        bool _audioScheduleFailed = false; // logged once per bring-up
+        bool _audioTooLateLogged = false; // the same
         std::uint64_t _audioPlayedEnd = 0; // sample index after the block played last; 0 = none yet
-        std::vector<bool> _audioRead; // per flow: the block of this callback was read
+        std::vector<bool> _audioRead; // per flow: the block of this frame was read
         std::size_t _maxSamplesPerFrame = 0; // largest block (ceil(48000 / frame rate))
 
         // Late/drop rate tracking for preroll reset (§2.4).
@@ -232,7 +252,6 @@ namespace mxldl::channel
         std::thread _supervisor;
         SupervisorWatch _supervisorWatch;
         util::Heartbeat _videoCallbackHeartbeat;
-        util::Heartbeat _audioCallbackHeartbeat;
         std::atomic<bool> _running{false};
         std::atomic<bool> _streamingUp{false};
 

@@ -70,8 +70,10 @@ namespace mxldl::dl
         virtual std::optional<std::uint64_t> scheduleFrame(std::uint8_t const* bytes, std::size_t size, std::int64_t displayTime,
             std::int64_t displayDuration, std::int64_t timeScale) = 0;
 
-        /// ScheduleAudioSamples with interleaved PCM.
-        virtual std::optional<std::string> scheduleAudio(void const* interleavedPcm, std::uint32_t sampleFrames) = 0;
+        /// Schedules interleaved PCM at stream time `streamSample` (48 kHz
+        /// samples since startPlayback). The card plays silence where no
+        /// audio is scheduled, so a hole does not move what follows.
+        virtual std::optional<std::string> scheduleAudio(void const* interleavedPcm, std::uint32_t sampleFrames, std::int64_t streamSample) = 0;
 
         virtual std::optional<std::string> beginAudioPreroll() = 0;
         virtual std::optional<std::string> endAudioPreroll() = 0;
