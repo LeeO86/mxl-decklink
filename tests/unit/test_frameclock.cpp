@@ -6,6 +6,8 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <random>
 #include <set>
 #include <thread>
@@ -112,7 +114,7 @@ namespace
 
     /// Runs an input for `seconds` of the source's time, as fast as possible.
     /// The first frame arrives `phaseNs` after the middle between two grains,
-    /// where MXL's nearest index changes.
+    /// where the nearest index changes.
     struct Faults
     {
         std::set<int> lost; // frames the card does not deliver
@@ -210,7 +212,7 @@ namespace
                 {
                     continue;
                 }
-                auto const time = v.hardwareTimestampNs - (mode.interlaced ? static_cast<std::uint64_t>(period) : 0);
+                auto const time = v.hardwareTimestampNs - static_cast<std::uint64_t>(period);
                 result.farthest = std::max<std::int64_t>(result.farthest, std::abs(static_cast<std::int64_t>(time - ::mxlIndexToTimestamp(&rate, head))));
                 auto const distance = static_cast<std::int64_t>(audio.headIndex() - util::audioSampleIndexOfFrame(rate, head));
                 if (firstDistance == 0)
@@ -235,7 +237,7 @@ namespace
     }
 }
 
-TEST_CASE("a source 5.6 ppm off the host clock loses no frame while its phase passes the middle between two grains")
+TEST_CASE("a source 5.6 ppm off the host clock loses no frame while its phase passes the one where the first index changes")
 {
     for (double const ppm : {5.6, -5.6, 0.0})
     {
@@ -243,8 +245,10 @@ TEST_CASE("a source 5.6 ppm off the host clock loses no frame while its phase pa
         {
             CAPTURE(ppm);
             CAPTURE(mode);
-            // 100 us before the middle, 18 s at 5.6 ppm; without a drift right on it.
-            auto const r = run(mode, ppm, ppm > 0 ? 100'000 : ppm < 0 ? -100'000 : 0, 40'000, 40);
+            // The start 1/20 of a frame before an index, and 100 us from
+            // that, 18 s at 5.6 ppm; without a drift right on it.
+            auto const edge = (mode == "NTSC" ? 33'366'667 : 20'000'000) * 9 / 20;
+            auto const r = run(mode, ppm, edge + (ppm > 0 ? 100'000 : ppm < 0 ? -100'000 : 0), 40'000, 40);
             MESSAGE(mode << " " << ppm << " ppm: lost " << r.lost << ", empty " << r.empty << ", audio moved by " << r.audioMoved << " samples");
             CHECK(r.lost == 0);
             CHECK(r.empty == 0);
@@ -275,7 +279,7 @@ TEST_CASE("a source far off the host clock slips one frame at a time, audio stay
             CHECK(r.audioMoved <= 4); // the cadence of 29.97 and 59.94
             // 1 ms: the clock calibration of the input is late by as much when
             // the host interrupts it, and all times move with it.
-            CHECK(static_cast<double>(r.farthest) <= period * 0.6 + 1e6);
+            CHECK(static_cast<double>(r.farthest) <= period * 1.2 + 1e6);
         }
     }
 }
@@ -298,7 +302,7 @@ TEST_CASE("frames that the card loses leave their grains empty, and the audio en
 
 TEST_CASE("one late timestamp costs a picture, but no audio")
 {
-    auto const r = run("HD720p50", 0, 15'000'000, 40'000, 10, {.late = {100, 300}});
+    auto const r = run("HD720p50", 0, 5'000'000, 40'000, 10, {.late = {100, 300}});
     CHECK(r.lost == 2);
     CHECK(r.empty == 2);
     CHECK(r.audioAtEnd == 0);
@@ -314,6 +318,62 @@ TEST_CASE("a slip at a frame without an audio packet moves the audio too")
     CHECK(r.audioAdded == 960);
 }
 
+TEST_CASE("frame clock: at every phase of the start, with 20 us or 2 ms of jitter, only the drift makes a slip")
+{
+    // 50 frames/s, 60 min: 20 ms at 5.6 ppm (1 frame), 137 ms at 38 ppm (6.8 frames).
+    mxlRational const rate{50, 1};
+    int const frames = 3600 * 50;
+    for (double const ppm : {5.6, -5.6, 38.0, -38.0, 0.0})
+    {
+        for (std::int64_t const jitterNs : {20'000, 2'000'000})
+        {
+            CAPTURE(ppm);
+            CAPTURE(jitterNs);
+            int back = 0; // slips against the drift
+            int most = 0;
+            std::int64_t ahead = -20'000'000; // of the audio's end from the arrival
+            for (int phase = 0; phase < 80; ++phase)
+            {
+                util::FrameClock clock;
+                std::minstd_rand random(static_cast<unsigned>(phase + 1));
+                std::uniform_int_distribution<std::int64_t> jitter(-jitterNs, jitterNs);
+                auto const start = ::mxlIndexToTimestamp(&rate, 90'000'000'000ULL) + static_cast<std::uint64_t>(phase * 250'000);
+                int slips = 0;
+                for (int n = 0; n < frames; ++n)
+                {
+                    auto const arrival = start + static_cast<std::uint64_t>(std::llround(n * 20e6 / (1 + ppm / 1e6)) + jitter(random));
+                    auto const step = clock.next(rate, arrival);
+                    back += step.slip != 0 && (ppm == 0 || (step.slip > 0) != (ppm < 0)) ? 1 : 0;
+                    slips += static_cast<int>(std::abs(step.slip));
+                    ahead = std::max(ahead, static_cast<std::int64_t>(::mxlIndexToTimestamp(&rate, step.index + 1) - arrival) - clock.early());
+                }
+                most = std::max(most, slips);
+            }
+            CHECK(back == 0);
+            CHECK(most <= static_cast<int>(std::ceil(std::abs(ppm) * 3600e-6 / 20e-3)));
+            CHECK(ahead <= 0);
+        }
+    }
+}
+
+TEST_CASE("an input 38 ppm off the host clock loses one frame per slip, also with 2 ms of jitter")
+{
+    for (double const ppm : {38.0, -38.0})
+    {
+        for (std::int64_t const jitterNs : {20'000, 2'000'000})
+        {
+            CAPTURE(ppm);
+            CAPTURE(jitterNs);
+            // 5.7 ms of drift, through the limit where a frame slips.
+            auto const r = run("HD720p50", ppm, ppm > 0 ? -5'500'000 : 8'500'000, jitterNs, 150);
+            MESSAGE(ppm << " ppm, jitter " << jitterNs << " ns: lost " << r.lost << ", empty " << r.empty);
+            CHECK((ppm > 0 ? r.lost : r.empty) == 1);
+            CHECK((ppm > 0 ? r.empty : r.lost) == 0);
+            CHECK(r.audioMoved <= 1);
+        }
+    }
+}
+
 TEST_CASE("frame clock: hours of drift with jitter slip once per frame, a clock that is set goes on at once")
 {
     mxlRational const rate{50, 1};
@@ -322,7 +382,7 @@ TEST_CASE("frame clock: hours of drift with jitter slip once per frame, a clock 
         util::FrameClock clock;
         std::minstd_rand random;
         std::uniform_int_distribution<std::int64_t> jitter(-500'000, 500'000);
-        auto const start = ::mxlIndexToTimestamp(&rate, 90'000'000'000ULL);
+        auto const start = ::mxlIndexToTimestamp(&rate, 90'000'000'000ULL) + 5'000'000;
         int slips = 0;
         int const frames = 10 * 3600 * 50; // 201.6 ms of drift: 10 frames
         for (int n = 0; n < frames; ++n)
@@ -334,10 +394,153 @@ TEST_CASE("frame clock: hours of drift with jitter slip once per frame, a clock 
         CHECK(slips == 10);
     }
     util::FrameClock clock;
-    auto const at = [&](std::uint64_t index) { return clock.next(rate, ::mxlIndexToTimestamp(&rate, index)); };
+    auto const at = [&](std::uint64_t index) { return clock.next(rate, ::mxlIndexToTimestamp(&rate, index + 1)); }; // when it arrived
     CHECK(at(1000).slip == 0);
     CHECK(at(1001).slip == 0);
     CHECK(at(1052).slip == 50);
     CHECK(at(1003).index == 1003);
     CHECK(at(1004).slip == 0);
+}
+
+TEST_CASE("an input's audio and ANC stay with their picture at every phase, and no audio lies in the future")
+{
+    for (std::string const modeName : {"HD720p50", "HD1080p25", "HD720p5994", "HD1080i50"})
+    {
+        auto const mode = *config::lookupVideoMode(modeName);
+        mxlRational const rate{mode.rateNumerator, mode.rateDenominator};
+        mxlRational const audioRate{48000, 1};
+        auto const period = 1'000'000'000LL * rate.denominator / rate.numerator;
+        std::error_code ec;
+        auto const path = (fs::is_directory("/dev/shm", ec) ? fs::path("/dev/shm") : fs::temp_directory_path()) / ("mxldl-framestart-" + modeName + "-" + std::to_string(::getpid()));
+        {
+            mxlbridge::Domain domain(path.string());
+            HandDevice device;
+            ops::Registry metrics;
+            config::Config global;
+            global.domainPath = path.string();
+            config::ChannelConfig ch;
+            ch.label = ch.groupHint = "in";
+            ch.videoModeName = modeName;
+            ch.videoMode = mode;
+            ch.audioChannelCount = 2;
+            ch.videoFlowId = *util::parseUuid("7a0c2e11-1c1d-4a55-9a6e-0b1c2d3e7f01");
+            ch.ancEnable = true;
+            ch.ancFlowId = *util::parseUuid("7a0c2e11-1c1d-4a55-9a6e-0b1c2d3e7f21");
+            ch.audioFlows.resize(1);
+            ch.audioFlows[0].flowId = *util::parseUuid("7a0c2e11-1c1d-4a55-9a6e-0b1c2d3e7f11");
+            ch.audioFlows[0].deckLinkChannels = {0, 1};
+            channel::InputChannel input(global, ch, device, domain, metrics, "test");
+            std::mutex mutex;
+            std::optional<channel::InputChannel::RuntimeFlows> replaced;
+            input.setRuntimeFlowsHandler([&](int, channel::InputChannel::RuntimeFlows const& flows) {
+                std::lock_guard const lock{mutex};
+                replaced = flows;
+            });
+            input.start();
+            auto const waitFor = [&](auto const& done) {
+                for (int i = 0; i < 1000 && !done(); ++i)
+                {
+                    std::this_thread::sleep_for(10ms);
+                }
+                return done();
+            };
+            REQUIRE(waitFor([&] { return input.status().state.load() == channel::State::Healthy; }));
+
+            auto video = std::make_unique<mxlbridge::VideoReader>(domain, ch.videoFlowId.toString());
+            auto audio = std::make_unique<mxlbridge::AudioReader>(domain, ch.audioFlows[0].flowId.toString());
+            auto anc = std::make_unique<mxlbridge::VideoReader>(domain, ch.ancFlowId->toString());
+
+            dl::VideoFrameView v;
+            v.width = mode.width;
+            v.height = mode.height;
+            v.rowBytes = util::v210RowBytes(v.width);
+            v.hasHardwareTimestamp = true;
+            v.ancPackets.resize(1);
+            v.ancPackets[0].lineNumber = 9;
+            v.ancPackets[0].userData = {1};
+            std::vector<std::uint8_t> const picture(v.rowBytes * v.height, 0x55);
+            v.bytes = picture.data();
+            std::vector<std::int32_t> const samples(2 * 2002, 1 << 20);
+            auto arrival = ::mxlIndexToTimestamp(&rate, ::mxlGetCurrentIndex(&rate) + 100);
+            std::uint64_t n = 0;
+            auto const send = [&](bool signal = true) {
+                arrival += static_cast<std::uint64_t>(period);
+                v.hardwareTimestampNs = arrival;
+                v.hasNoInputSource = !signal;
+                dl::AudioPacketView a;
+                a.bytes = samples.data();
+                a.sampleFrames = static_cast<std::size_t>(util::audioSampleIndexOfFrame(rate, n + 1) - util::audioSampleIndexOfFrame(rate, n));
+                ++n;
+                device.callbacks.onFrame(v, signal ? &a : nullptr);
+            };
+            std::int64_t lowest = 1'000'000;
+            std::int64_t highest = -1'000'000;
+            std::int64_t ahead = -1'000'000;
+            int ancOff = 0;
+            int notItsStart = 0;
+            auto const ancFrame = [&] { return anc->headIndex() / (mode.interlaced ? 2 : 1); }; // two fields a frame
+            auto const look = [&] {
+                auto const frame = video->headIndex();
+                auto const end = static_cast<std::int64_t>(audio->headIndex());
+                auto const off = end - static_cast<std::int64_t>(util::audioSampleIndexOfFrame(rate, frame + 1));
+                lowest = std::min(lowest, off);
+                highest = std::max(highest, off);
+                ahead = std::max(ahead, end - static_cast<std::int64_t>(::mxlTimestampToIndex(&audioRate, arrival)));
+                ancOff += ancFrame() == frame ? 0 : 1;
+                // The index of the frame's start, or the one before.
+                auto const start = static_cast<std::int64_t>(arrival - static_cast<std::uint64_t>(period) - ::mxlIndexToTimestamp(&rate, frame));
+                notItsStart += start >= -period / 4 - 1'000'000 && start <= period * 12 / 10 + 1'000'000 ? 0 : 1;
+            };
+            auto const steady = [&](int frames) {
+                for (int i = 0; i < frames; ++i)
+                {
+                    send();
+                    look();
+                }
+            };
+            auto const second = static_cast<int>(rate.numerator / rate.denominator) + 2;
+            for (int phase = 0; phase < 20; ++phase)
+            {
+                // The signal comes back a twentieth of a frame later each time.
+                send(false);
+                arrival += static_cast<std::uint64_t>(period / 20);
+                steady(5);
+            }
+            // Frames get lost, then the source slips one frame each way: in
+            // the second after it the audio may be behind, not ahead.
+            for (auto const jump : {2 * period, -period / 2, -period / 2, period / 2, period / 2, period / 2})
+            {
+                arrival += static_cast<std::uint64_t>(jump);
+                for (int i = 0; i < second; ++i)
+                {
+                    send();
+                    auto const end = static_cast<std::int64_t>(audio->headIndex());
+                    ahead = std::max(ahead, end - static_cast<std::int64_t>(::mxlTimestampToIndex(&audioRate, arrival)));
+                    ancOff += ancFrame() == video->headIndex() ? 0 : 1;
+                }
+                steady(5);
+            }
+            // Another format, and the flows that come with it.
+            device.callbacks.onFormatChanged({mode, true});
+            REQUIRE(waitFor([&] {
+                std::lock_guard const lock{mutex};
+                return replaced.has_value() && input.status().state.load() == channel::State::Healthy;
+            }));
+            video = std::make_unique<mxlbridge::VideoReader>(domain, replaced->videoId);
+            audio = std::make_unique<mxlbridge::AudioReader>(domain, replaced->audioIds[0].second);
+            anc = std::make_unique<mxlbridge::VideoReader>(domain, replaced->ancId.value());
+            arrival += 6'000'000'000ULL + static_cast<std::uint64_t>(period / 3);
+            steady(5);
+            input.stop();
+
+            CAPTURE(modeName);
+            MESSAGE(modeName << ": audio " << lowest << " to " << highest << " samples after its picture, " << ahead << " ahead of its arrival");
+            CHECK(lowest >= -480);
+            CHECK(highest <= 1); // the cadence of 59.94
+            CHECK(ahead <= 1);
+            CHECK(ancOff == 0);
+            CHECK(notItsStart == 0);
+        }
+        fs::remove_all(path, ec);
+    }
 }

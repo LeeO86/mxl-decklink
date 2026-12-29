@@ -24,6 +24,7 @@
 #include "mxlbridge/videowriter.hpp"
 #include "ops/metrics.hpp"
 #include "util/anc.hpp"
+#include "util/frameclock.hpp"
 #include "util/interlace.hpp"
 #include "util/v210.hpp"
 
@@ -130,8 +131,7 @@ TEST_CASE("frame index k from the frame's start time: grain 2k for the first fie
     {
         CAPTURE(lateMs);
         auto const arrival = static_cast<std::uint64_t>(static_cast<std::int64_t>(frameStart + 40'000'000ULL) + lateMs * 1'000'000LL);
-        auto const start = util::interlacedFrameStart(i50, arrival);
-        CHECK(::mxlTimestampToIndex(&i50, start) == k);
+        CHECK(util::FrameClock{}.next(i50, arrival).index == (lateMs == -15 ? k - 1 : k)); // more than 2 ms early: the one before
     }
     // Grain 2k of the field-rate flow is the frame's start, 2k + 1 half a
     // frame later.
@@ -142,8 +142,7 @@ TEST_CASE("frame index k from the frame's start time: grain 2k for the first fie
     mxlRational const field5994{60000, 1001};
     std::uint64_t const k2 = 53'709'000'000ULL;
     auto const start2 = ::mxlIndexToTimestamp(&i5994, k2);
-    auto const late2 = util::interlacedFrameStart(i5994, start2 + 33'366'667ULL + 2'000'000ULL);
-    CHECK(::mxlTimestampToIndex(&i5994, late2) == k2);
+    CHECK(util::FrameClock{}.next(i5994, start2 + 33'366'667ULL + 2'000'000ULL).index == k2);
     CHECK(::mxlIndexToTimestamp(&field5994, 2 * k2) == start2);
 }
 

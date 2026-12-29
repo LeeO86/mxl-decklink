@@ -32,10 +32,6 @@ namespace mxldl::util
         return fieldHead == 0 ? 0 : (fieldHead - 1) / 2;
     }
 
-    /// Capture: start of the frame that arrived at TAI `arrivalTai`, one frame
-    /// period before. Its TAI frame index k gives the grains 2k and 2k + 1.
-    std::uint64_t interlacedFrameStart(mxlRational const& frameRate, std::uint64_t arrivalTai);
-
     /// Copies the frame lines of `parity` (parity, parity + 2, ...) into
     /// consecutive rows of `field` (frameHeight / 2 rows). Each row copies
     /// min(frameRowBytes, fieldRowBytes) bytes.

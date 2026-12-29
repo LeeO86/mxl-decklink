@@ -95,9 +95,9 @@ namespace mxldl::channel
         void tearDownStreaming();
         void handleFrame(dl::VideoFrameView const& video, dl::AudioPacketView const* audio);
         void countSlip(std::int64_t slip, std::uint64_t tai);
-        /// Moves the audio when it has been off `wanted`, the place of its
-        /// picture, for a second.
-        void keepAudioWithPicture(std::uint64_t wanted, mxlRational const& frameRate, std::size_t packetSamples);
+        /// Moves the audio when it has been off `wanted`, where it ends for its
+        /// picture, for a second; with a picture that was dropped at once.
+        void keepAudioWithPicture(std::uint64_t wanted, mxlRational const& frameRate, std::size_t packetSamples, bool pictureDropped);
         void writeSilence(std::uint64_t endIndex, std::size_t samples);
         void handleFormatChange(dl::FormatChange const& fc);
         void performFormatChange();
@@ -167,7 +167,6 @@ namespace mxldl::channel
         // Audio index continuity (§3.4).
         std::uint64_t _nextAudioEndIndex = 0;
         bool _audioIndexValid = false;
-        std::int64_t _audioOffset = 0; // of the audio's end from the index of its picture, samples
         int _audioOffFrames = 0; // frames in a row with another distance
         std::size_t _audioSurplus = 0; // samples still to be left out
 
