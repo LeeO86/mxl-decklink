@@ -71,7 +71,9 @@ namespace mxldl::ops
             // §2.2/mxl.h: periodic stale-flow garbage collection (~60 s).
             if (--gcCountdown <= 0)
             {
+                _heartbeat.rest(); // removing old flows may take long
                 _domain.garbageCollect();
+                _heartbeat.beat();
                 gcCountdown = 60;
             }
 

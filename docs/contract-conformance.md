@@ -26,11 +26,11 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | MXL-5 | met | `domain_def.json` and `options.json` are only written when they are missing. Same file after a restart, tested with the image. |
 | MXL-6 | met | No `hostIPC` in `deploy/`; tested in containers with their own IPC namespace. |
 | MXL-7 | met | `video/v210`, `video/v210a`, `audio/float32`, `video/smpte291`. |
-| MXL-8 | gap | A format change seen on an `auto` input gives new flow ids (§3.8, README). When the user changes `CHx_VIDEO_MODE` and leaves the flow id, the new format has the old id. |
+| MXL-8 | gap | A format change seen on an `auto` input gives new flow ids (§3.8), and so does another `CHx_VIDEO_MODE` set in the web UI (`tests/integration/senders.py`). Another `CHx_PIXEL_FORMAT` or `CHx_AFn_CHANNEL_COUNT`, or a mode or id set by the environment, keeps the id; the README tells the user to set a new one. |
 | MXL-9 | met | `MXL_HISTORY_DURATION_MS`, 200 ms without it (or `MXL_HISTORY_DURATION_NS`). |
 | MXL-10 | met | README "What an instance writes and needs". |
 | MXL-11 | met | The hint is at least the samples of one frame, the size of a commit (`src/channel/input_channel.cpp`). Video commits whole grains. |
-| MXL-12 | gap | `tests/unit/test_flow_reopen.cpp`: the new picture and the new sound within 3 s. 12 cases with containers, see the pull request. During a gap the last frame is held (the SDI output must not stop) and the channel is `degraded`; there is no time limit for the hold, so a frozen picture can stay (open decision). |
+| MXL-12 | gap | `tests/unit/test_flow_reopen.cpp`: the new picture and the new sound within 3 s. 12 cases with containers, see the pull request. During a gap the last picture is held without a time limit, on purpose: the SDI output must not stop. The channel is `degraded` then, and `mxl_decklink_frames_repeated_total` counts. |
 | MXL-13 | met | Video: `mxl_decklink_frames_repeated_total{reason}`. Audio: `mxl_decklink_input_missing_samples_total{input}`, stalls in `mxl_decklink_source_stalls_total`. |
 | MXL-14 | met | `CHx_READ_OFFSET_GRAINS`. |
 | MXL-15 | met | Commit in `docker/Dockerfile` and `.github/workflows/ci.yaml`. |
@@ -51,7 +51,7 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | NMOS-7 | met | On node and device. Tested with the image and a registry. |
 | NMOS-8 | met | `<group>:Video`, `:Audio`, `:Data`. |
 | NMOS-9 | met | README "What an instance writes and needs". |
-| NMOS-10 | gap | Two audio flows of one channel have the same label and the same group hint (`<label> Audio`). Equal `CHx_LABEL` values are not refused, only warned about. |
+| NMOS-10 | gap | The labels of one channel are unique (`<label> Audio`, `<label> Audio 2`), also in the group hint. Equal `CHx_LABEL` values are not refused, only warned about. |
 | NMOS-11 | gap | A label change in the web UI is in IS-04 at once. SHOULD: the web UI does not warn that planned connections use the label. |
 | NMOS-12 | met | `CHx_DIRECTION`, `CHx_VIDEO_MODE`, `CHx_AFn_CHANNEL_COUNT`. |
 | NMOS-13 | met | §4.1. |
@@ -77,12 +77,12 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | NET-6 | not applicable | There are no internal listeners. |
 | NET-7 | gap | One HTML file without external content, no other ports. SHOULD: the API is called with absolute paths, so it does not work under a sub-path. |
 | NET-8 | not applicable | There are no uploads. |
-| HLT-1 | met | §7.1: housekeeping, channel supervisors and card callbacks, 10 s; `tests/unit/test_senders.cpp`. |
+| HLT-1 | met | §7.1: housekeeping and card callbacks, 10 s; `tests/unit/test_senders.cpp`. A channel's supervisor thread is not watched here, because a slow card is normal: after 60 s it gives a log line and the state `degraded`. |
 | HLT-2 | gap | `/readyz` is 200 when `MXL_HEALTH_MIN_HEALTHY_CHANNELS` channels are set up (default 1; an output always counts), so flows of other inputs can still be missing. |
 | HLT-3 | met | `tests/integration/smoke.sh`: 200 without an SDI signal. |
 | HLT-4 | gap | The web port is fine with 1200 connections that send nothing. The same on `NMOS_PORT` takes `/livez` away until they close: nmos-cpp has no connection limit. |
 | HLT-5 | gap | While the card cannot be opened (up to 10 tries, some minutes) the web server is not up yet, so `/livez` does not answer. |
-| HLT-6 | gap | 75, 78 and 143 as in the contract, tested with the image. One more code: 2, when another program changes the card profile. The entry point ends with 78 when `/dev/blackmagic` is missing, although a retry can help. |
+| HLT-6 | gap | 75, 78 and 143 as in the contract, tested with the image; 75 also when `/dev/blackmagic` is missing. One more code: 2, when another program changes the card profile. |
 | SHD-1 | met | 143 after less than 1 s in the lab, node deleted, then the domain removed; `tests/integration/platform-lifecycle.sh`. |
 | SHD-2 | met | See MXL-18; the scan root itself is refused (`mxl_cleanup_refused`). |
 | SHD-3 | not applicable | There are no child processes or long jobs. |
@@ -161,7 +161,7 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | RES-4 | met | No CPU flags beyond the x86-64 baseline. |
 | RES-5 | met | Nothing prevents exclusive CPUs; `deploy/mxl-decklink.yaml` has requests equal to limits. |
 | RES-6 | met | README "What an instance writes and needs". |
-| RT-1 | met | `RT_SCHED`, default `false`. |
+| RT-1 | met | `RT_SCHED`, default `false`. It stays off: the callbacks that carry the media run on threads of the DeckLink library (RT-5). |
 | RT-2 | gap | `MXL_REALTIME_PRIORITY` is 50 by default and may be up to 99. |
 | RT-3 | gap | The binary has no file capability, so `SYS_NICE` has no effect. An rtprio limit works (§5.3). |
 | RT-4 | met | Log `rt_priority_failed`, `mxl_decklink_realtime_active` 0. Tested with the image. |

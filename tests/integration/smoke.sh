@@ -347,7 +347,7 @@ page=$(webapi /) || page=""
 grep -q "mxl-decklink" <<<"$page" || fail "web UI index page not served (got ${#page} bytes)"
 # Health and metrics share WEB_PORT.
 [[ "$(http_code /livez)" == "200" ]] || fail "/livez not on WEB_PORT"
-curl -s --max-time 3 "http://127.0.0.1:$WEB_PORT/metrics" | grep -q mxl_decklink_frames_total \
+curl -s --max-time 3 "http://127.0.0.1:$WEB_PORT/metrics" | grep mxl_decklink_frames_total >/dev/null \
     || fail "/metrics not on WEB_PORT"
 state=$(webapi /api/status | python3 -c "import json,sys; print(json.load(sys.stdin)['channels'][0]['state'])") || state=err
 [[ "$state" == "healthy" ]] || fail "web /api/status channel state: $state"

@@ -905,12 +905,19 @@ TEST_CASE("a source that was missing for 9 s plays within 3 s of its return")
     // the source was missing (the output started before its source).
     Rig rig("return");
     channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+    LogCapture logs;
     out.start();
     std::this_thread::sleep_for(9s);
     CHECK(rig.played->frameCount() == 0);
+    // Tried every second, but logged once, and again after a minute.
+    CHECK(out.status().reconnects.load() >= 6);
+    CHECK(logs.of("output_channel_bringup_exception").size() == 1);
+    CHECK(logs.of("channel_bringup_failed").size() == 1);
+    CHECK(logs.of("channel_state_changed").size() <= 2);
     auto const source = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
     CHECK(waitUntil([&] { return rig.played->countSince(0, kGen1) >= 10; }, 3s));
     CHECK(out.status().state.load() == channel::State::Healthy);
+    CHECK(logs.of("channel_state_changed").back().find("\"to\":\"healthy\"") != std::string::npos);
     out.stop();
 }
 

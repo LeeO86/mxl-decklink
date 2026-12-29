@@ -101,7 +101,9 @@ namespace mxldl::config
                     "Channel direction; presence activates the channel.", false},
                 {"SUBDEVICE_INDEX", SettingKind::Channel, "int", {}, "", "Zero-based sub-device index within the card.", false},
                 {"VIDEO_MODE", SettingKind::Channel, "enum", videoModes, "auto",
-                    "'auto' (input format detection, inputs only) or an explicit mode (§3.2.1).", false},
+                    "'auto' (input format detection, inputs only) or an explicit mode (§3.2.1). "
+                    "Another mode gives an input new video and ANC flow ids: connect its receivers again.",
+                    false},
                 {"PIXEL_FORMAT", SettingKind::Channel, "enum", {"10BitYUV", "10BitYUVA", "8BitYUV"}, "10BitYUV", "DeckLink pixel format (§3.3).",
                     false},
                 {"ALLOW_FORMAT_CONVERSION", SettingKind::Channel, "bool", {}, "false", "Permit 8-bit → v210 expansion (§3.3).", false},

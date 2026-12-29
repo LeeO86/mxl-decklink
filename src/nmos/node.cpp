@@ -149,6 +149,11 @@ namespace mxldl::nmosnode
             web::json::push_back(tags[U("urn:x-nmos:tag:grouphint/v1.0")], nmos::make_group_hint({us(group), us(role)}));
         }
 
+        std::string roleOf(config::ChannelConfig const& channel, nmosroute::Leg const& leg)
+        {
+            return leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? config::audioRole(channel, leg.audioIndex) : "Data";
+        }
+
         void setLabel(nmos::resource& resource, std::string const& label, std::string const& description)
         {
             resource.data[U("label")] = web::json::value::string(us(label));
@@ -572,7 +577,7 @@ namespace mxldl::nmosnode
                         flow.data[U("grain_rate")] = nmos::make_rational(ancRateOf(mode));
                         flow.data[U("media_type")] = value::string(nmos::media_types::video_smpte291.name);
                     }
-                    auto const role = leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data";
+                    auto const role = roleOf(*ch, leg);
                     setLabel(source, ch->label + " " + role, "mxl-decklink source");
                     setLabel(flow, ch->label + " " + role, "mxl-decklink flow");
                     tagGroup(source, group, role);
@@ -653,7 +658,7 @@ namespace mxldl::nmosnode
                         set[U("urn:x-nmos:cap:format:grain_rate")] = nmos::make_caps_rational_constraint({ancRateOf(mode)});
                         receiver.data[U("caps")] = capsWith(std::move(set), nmos::media_types::video_smpte291.name);
                     }
-                    auto const role = leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data";
+                    auto const role = roleOf(*ch, leg);
                     setLabel(receiver, ch->label + " " + role, "MXL receiver");
                     tagGroup(receiver, group, role);
                     receiver.data[U("version")] = value::string(nmos::make_version());
@@ -725,7 +730,7 @@ namespace mxldl::nmosnode
                     flow = nmos::make_raw_audio_flow(us(flowId), us(leg.sourceId), us(deviceId), nmos::rational{48000, 1}, nmos::media_types::audio_float32, 32,
                         model->settings);
                     flow.data[U("channel_count")] = count;
-                    setLabel(flow, ch->label + " Audio", "mxl-decklink flow");
+                    setLabel(flow, ch->label + " " + roleOf(*ch, leg), "mxl-decklink flow");
                 }
                 else
                 {
@@ -734,8 +739,7 @@ namespace mxldl::nmosnode
                     flow.data[U("media_type")] = web::json::value::string(nmos::media_types::video_smpte291.name);
                     setLabel(flow, ch->label + " Data", "mxl-decklink flow");
                 }
-                tagGroup(flow, ch->groupHint.empty() ? ch->label : ch->groupHint,
-                    leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data");
+                tagGroup(flow, ch->groupHint.empty() ? ch->label : ch->groupHint, roleOf(*ch, leg));
                 // Two senders that swap their ids: the new id is still the other one's flow, and the
                 // old id is already the other one's new flow.
                 if (nmos::find_resource(model->node_resources, {us(flowId), nmos::types::flow}) != model->node_resources.end())
@@ -882,11 +886,11 @@ namespace mxldl::nmosnode
                     saveActivation(Job{activation, std::nullopt}, known);
                 }
 
-                if (old->label == ch->label && old->groupHint == ch->groupHint)
+                if (old->label == ch->label && old->groupHint == ch->groupHint && roleOf(*old, leg) == roleOf(*ch, leg))
                 {
                     continue;
                 }
-                std::string const role = leg.kind == nmosroute::LegKind::Video ? "Video" : leg.kind == nmosroute::LegKind::Audio ? "Audio" : "Data";
+                auto const role = roleOf(*ch, leg);
                 for (auto const& id : {leg.id, leg.sourceId, leg.sender ? currentFlow(leg.id) : std::string()})
                 {
                     nmos::modify_resource(model->node_resources, us(id), [&](nmos::resource& resource) {

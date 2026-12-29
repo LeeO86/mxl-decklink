@@ -14,6 +14,7 @@
 
 #include "channel/reopen_schedule.hpp"
 #include "channel/state.hpp"
+#include "channel/supervisor_watch.hpp"
 #include "config/config.hpp"
 #include "decklink/device.hpp"
 #include "mxlbridge/audioreader.hpp"
@@ -229,7 +230,7 @@ namespace mxldl::channel
         std::uint64_t _recentWindowStart = 0;
 
         std::thread _supervisor;
-        util::Heartbeat _heartbeat; // of the supervisor
+        SupervisorWatch _supervisorWatch;
         util::Heartbeat _videoCallbackHeartbeat;
         util::Heartbeat _audioCallbackHeartbeat;
         std::atomic<bool> _running{false};
@@ -241,10 +242,13 @@ namespace mxldl::channel
         std::atomic<bool> _reopenRequested{false};
         ReopenSchedule _reopen; // supervisor thread only
         bool _sourceUnavailable = false; // the last bring-up failed because of the source; supervisor thread only
+        bool _quietRetry = false; // this try for a source that is still missing is not logged; supervisor thread only
+        std::string _retryReason; // why the last try failed; supervisor thread only
         bool _reopenDegraded = false; // supervisor thread only
         std::map<std::uint64_t, std::uint64_t> _reopenedFiles; // inode, steady ns of the last re-open; supervisor thread only
 
         // followLiveFlows(), supervisor thread only.
+        std::atomic<bool> _sourceTrouble{false}; // set by the callbacks: a flow stalls or is invalid
         std::uint64_t _nextLookNs = 0;
         std::map<std::pair<std::string, std::string>, std::string> _foundPaths; // by domain id and flow id
 
@@ -321,5 +325,7 @@ namespace mxldl::channel
         ops::Gauge* _readOffsetGauge = nullptr;
 
         void setState(State s);
+        /// True when a failed try for a missing source is worth a log line.
+        bool isNewsForLog(std::string const& reason);
     };
 }

@@ -1059,4 +1059,11 @@ namespace mxldl::config
 
         return cfg;
     }
+
+    std::string audioRole(ChannelConfig const& channel, int audioFlowIndex)
+    {
+        auto const it = std::ranges::find(channel.audioFlows, audioFlowIndex, &AudioFlowConfig::index);
+        auto const number = it - channel.audioFlows.begin() + 1;
+        return it == channel.audioFlows.end() || number == 1 ? "Audio" : "Audio " + std::to_string(number);
+    }
 }

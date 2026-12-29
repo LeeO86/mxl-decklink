@@ -129,7 +129,6 @@ namespace mxldl::channel
         , _subDevice(subDevice)
         , _domain(domain)
         , _cardIdLabel(std::move(cardIdLabel))
-        , _heartbeat("output channel " + std::to_string(chCfg.index))
         , _videoCallbackHeartbeat("video callback of channel " + std::to_string(chCfg.index))
         , _audioCallbackHeartbeat("audio callback of channel " + std::to_string(chCfg.index))
     {
@@ -185,7 +184,8 @@ namespace mxldl::channel
     {
         auto const prev = _status.state.exchange(s);
         _stateGauge->set(static_cast<double>(static_cast<int>(s)));
-        if (prev != s)
+        bool const retrying = s == State::Init || s == State::Failed;
+        if (prev != s && !(_quietRetry && retrying))
         {
             log::info("channel_state_changed",
                 {
@@ -196,6 +196,13 @@ namespace mxldl::channel
                     {"to", stateName(s)},
                 });
         }
+    }
+
+    bool OutputChannel::isNewsForLog(std::string const& reason)
+    {
+        bool const other = reason != _retryReason;
+        _retryReason = reason;
+        return other || !_quietRetry;
     }
 
     void OutputChannel::start()
@@ -241,6 +248,7 @@ namespace mxldl::channel
     void OutputChannel::supervisorLoop()
     {
         std::size_t attempt = 0;
+        std::uint64_t lastRetryLogNs = 0;
         while (_running.load())
         {
             if (!_cfg.videoMxlActive)
@@ -255,19 +263,31 @@ namespace mxldl::channel
                 return;
             }
 
-            _heartbeat.beat();
+            if (_supervisorWatch.moved())
+            {
+                log::info("channel_supervisor_goes_on", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}});
+                updateRunningState();
+            }
             followLiveFlows();
             if (!_streamingUp.load())
             {
-                _heartbeat.rest(); // a start may take long
                 if (attempt > 0)
                 {
                     _reconnectTotal->inc();
                     _status.reconnects.fetch_add(1);
                 }
+                // Looked for every second, logged once and then once a minute,
+                // or when the reason is another one.
+                _quietRetry = attempt > 0 && _sourceUnavailable && steadyNowNs() - lastRetryLogNs < 60'000'000'000ULL;
+                if (!_quietRetry)
+                {
+                    lastRetryLogNs = steadyNowNs();
+                }
                 if (bringUp())
                 {
                     attempt = 0;
+                    _quietRetry = false;
+                    _retryReason.clear();
                 }
                 else
                 {
@@ -279,12 +299,15 @@ namespace mxldl::channel
                         // enough to play within 3 s of its return.
                         waitMs = std::min(waitMs, kSourceRetryMaxMs);
                     }
-                    log::warn("channel_bringup_failed",
-                        {
-                            {"channel_index", _cfg.index},
-                            {"channel_label", _cfg.label},
-                            {"retry_in_ms", waitMs},
-                        });
+                    if (!_quietRetry)
+                    {
+                        log::warn("channel_bringup_failed",
+                            {
+                                {"channel_index", _cfg.index},
+                                {"channel_label", _cfg.label},
+                                {"retry_in_ms", waitMs},
+                            });
+                    }
                     for (std::uint64_t waited = 0; waited < waitMs && _running.load(); waited += 50)
                     {
                         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -308,7 +331,6 @@ namespace mxldl::channel
             superviseStalls();
             waitForWork(std::chrono::milliseconds(100));
         }
-        _heartbeat.rest();
     }
 
     void OutputChannel::probeStreamTime()
@@ -427,14 +449,17 @@ namespace mxldl::channel
             _videoConfig = _videoReader->configInfo();
             if (auto const details = formatMismatch())
             {
-                log::error("output_format_mismatch",
-                    {
-                        {"channel_index", _cfg.index},
-                        {"channel_label", _cfg.label},
-                        {"video_mode", _mode.name},
-                        {"flow_id", _cfg.videoFlowId.toString()},
-                        {"details", *details},
-                    });
+                if (isNewsForLog(*details))
+                {
+                    log::error("output_format_mismatch",
+                        {
+                            {"channel_index", _cfg.index},
+                            {"channel_label", _cfg.label},
+                            {"video_mode", _mode.name},
+                            {"flow_id", _cfg.videoFlowId.toString()},
+                            {"details", *details},
+                        });
+                }
                 tearDownStreaming();
                 return false;
             }
@@ -475,8 +500,11 @@ namespace mxldl::channel
             // output on and off at every try.
             if (!waitForShowableGrain())
             {
-                log::warn("source_has_no_valid_grain",
-                    {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"flow_id", _cfg.videoFlowId.toString()}});
+                if (isNewsForLog("no valid grain"))
+                {
+                    log::warn("source_has_no_valid_grain",
+                        {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"flow_id", _cfg.videoFlowId.toString()}});
+                }
                 tearDownStreaming();
                 return false;
             }
@@ -782,7 +810,10 @@ namespace mxldl::channel
         }
         catch (std::exception const& e)
         {
-            log::warn("output_channel_bringup_exception", {{"channel_index", _cfg.index}, {"details", e.what()}});
+            if (isNewsForLog(e.what()) || !_sourceUnavailable)
+            {
+                log::warn("output_channel_bringup_exception", {{"channel_index", _cfg.index}, {"details", e.what()}});
+            }
             tearDownStreaming();
             return false;
         }
@@ -1141,8 +1172,8 @@ namespace mxldl::channel
     void OutputChannel::onFrameCompleted(std::uint64_t /*frameId*/, dl::CompletionResult result)
     {
         auto const deliveredNs = steadyNowNs(); // before the lock: when the card called
-        util::Heartbeat::Running const running{_videoCallbackHeartbeat};
         std::lock_guard const callbackLock{_callbackMutex};
+        util::Heartbeat::Running const running{_videoCallbackHeartbeat};
         if (!_playing.load())
         {
             return;
@@ -1261,8 +1292,8 @@ namespace mxldl::channel
 
     void OutputChannel::onRenderAudio(bool /*preroll*/)
     {
-        util::Heartbeat::Running const running{_audioCallbackHeartbeat};
         std::lock_guard const callbackLock{_callbackMutex};
+        util::Heartbeat::Running const running{_audioCallbackHeartbeat};
         if (_audioFlows.empty() || !_playback)
         {
             return;
@@ -1430,16 +1461,22 @@ namespace mxldl::channel
         };
         if (_streamingUp.load())
         {
-            std::lock_guard const lock{_callbackMutex};
-            if (_videoStalled || _videoFlowInvalid)
+            // The callback lock only with a reason: a callback could wait for it.
+            if (_sourceTrouble.exchange(false))
             {
-                want(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId);
-            }
-            for (auto const& af : _audioFlows)
-            {
-                if (af.stalled || af.flowInvalid)
+                std::lock_guard const lock{_callbackMutex};
+                if (_videoStalled || _videoFlowInvalid)
                 {
-                    want(af.cfg.readerDomainPath, af.cfg.readerDomainId, af.cfg.flowId);
+                    _sourceTrouble.store(true);
+                    want(_cfg.readerDomainPath, _cfg.readerDomainId, _cfg.videoFlowId);
+                }
+                for (auto const& af : _audioFlows)
+                {
+                    if (af.stalled || af.flowInvalid)
+                    {
+                        _sourceTrouble.store(true);
+                        want(af.cfg.readerDomainPath, af.cfg.readerDomainId, af.cfg.flowId);
+                    }
                 }
             }
         }
@@ -1523,6 +1560,7 @@ namespace mxldl::channel
             return;
         }
         _videoFlowInvalid = true;
+        _sourceTrouble.store(true);
         if (_sync)
         {
             _sync->removeReader(_videoReader->handle());
@@ -1544,6 +1582,7 @@ namespace mxldl::channel
             if (af.reader && !af.flowInvalid && af.cfg.flowId == flowId)
             {
                 af.flowInvalid = true;
+                _sourceTrouble.store(true);
                 af.stalled = false;
                 if (_sync)
                 {
@@ -1821,7 +1860,7 @@ namespace mxldl::channel
         {
             return;
         }
-        setState(_reopenDegraded || _stallDegraded || _lateDegraded ? State::Degraded : State::Healthy);
+        setState(_supervisorWatch.found() || _reopenDegraded || _stallDegraded || _lateDegraded ? State::Degraded : State::Healthy);
     }
 
     void OutputChannel::setVideoStalled(bool stalled)
@@ -1831,6 +1870,7 @@ namespace mxldl::channel
             return;
         }
         _videoStalled = stalled;
+        _sourceTrouble.store(true);
         _videoStallHead = stalled ? _videoReader->headIndex() : 0;
         if (_sync)
         {
@@ -1873,6 +1913,7 @@ namespace mxldl::channel
             if (af.reader && !af.flowInvalid && af.reader->handle() == handle)
             {
                 af.stalled = stalled;
+                _sourceTrouble.store(true);
                 af.stallHead = head;
             }
         }
@@ -2236,6 +2277,21 @@ namespace mxldl::channel
 
     void OutputChannel::housekeeping()
     {
+        bool const known = _supervisorWatch.found();
+        if (_supervisorWatch.hangs())
+        {
+            if (!known)
+            {
+                log::error("channel_supervisor_hangs",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"details", "a call, for example of the driver, does not return: no start, format change or switch until it does"},
+                    });
+                setState(State::Degraded);
+            }
+            return;
+        }
         if (!_streamingUp.load() || !_playback)
         {
             return;

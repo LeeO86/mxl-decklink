@@ -158,7 +158,7 @@ wait_readyz 40 '*"nmos_registered":true* 200'
 
 stop_registry
 wait_readyz 40 '*"nmos_registered":false* 200'
-curl -s --max-time 2 "http://127.0.0.1:${WEB_PORT}/metrics" | grep -q '^mxl_decklink_nmos_registered 0$' || fail "mxl_decklink_nmos_registered is not 0"
+curl -s --max-time 2 "http://127.0.0.1:${WEB_PORT}/metrics" | grep '^mxl_decklink_nmos_registered 0$' >/dev/null || fail "mxl_decklink_nmos_registered is not 0"
 start_registry
 wait_readyz 60 '*"nmos_registered":true* 200'
 

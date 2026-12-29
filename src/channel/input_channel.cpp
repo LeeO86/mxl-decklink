@@ -45,7 +45,6 @@ namespace mxldl::channel
         , _subDevice(subDevice)
         , _domain(domain)
         , _cardIdLabel(std::move(cardIdLabel))
-        , _heartbeat("input channel " + std::to_string(chCfg.index))
         , _callbackHeartbeat("capture callback of channel " + std::to_string(chCfg.index))
     {
         _useHardwareTimestamps.store(globalCfg.timestampSource == config::TimestampSourceCfg::Hardware);
@@ -155,10 +154,12 @@ namespace mxldl::channel
         std::size_t attempt = 0;
         while (_running.load())
         {
-            _heartbeat.beat();
+            if (_supervisorWatch.moved())
+            {
+                log::info("channel_supervisor_goes_on", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}});
+            }
             if (!_streamingUp.load())
             {
-                _heartbeat.rest(); // a start may take long
                 if (attempt > 0)
                 {
                     _reconnectTotal->inc();
@@ -196,7 +197,6 @@ namespace mxldl::channel
             if (havePending)
             {
                 performFormatChange();
-                _heartbeat.beat();
             }
             if (_streamingUp.load())
             {
@@ -223,7 +223,6 @@ namespace mxldl::channel
 
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        _heartbeat.rest();
     }
 
     bool InputChannel::bringUp()
@@ -422,7 +421,7 @@ namespace mxldl::channel
         ap.id = flow.flowId;
         ap.label = afCfg.label.empty() ? _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-audio" + std::to_string(afCfg.index + 1) : afCfg.label;
         ap.description = "mxl-decklink input channel " + std::to_string(_cfg.index) + " audio flow " + std::to_string(afCfg.index);
-        ap.groupHint = _cfg.groupHint + ":Audio";
+        ap.groupHint = _cfg.groupHint + ":" + config::audioRole(_cfg, afCfg.index);
         ap.sourceId = _cfg.sourceId;
         ap.deviceId = _cfg.deviceId;
         ap.channelCount = static_cast<std::uint32_t>(afCfg.channelCount);
@@ -555,7 +554,6 @@ namespace mxldl::channel
 
     void InputChannel::handleFrame(dl::VideoFrameView const& video, dl::AudioPacketView const* audio)
     {
-        util::Heartbeat::Running const running{_callbackHeartbeat};
         auto const callbackStart = util::taiNowNs();
 
         // §3.6: signal loss → standby, no grain committed (ring gap).
@@ -577,7 +575,7 @@ namespace mxldl::channel
             _audioIndexValid = false;
         }
         _status.signalLocked.store(true);
-        if (_status.state.load() == State::Degraded)
+        if (_status.state.load() == State::Degraded && !_supervisorWatch.found())
         {
             setState(State::Healthy);
         }
@@ -587,6 +585,7 @@ namespace mxldl::channel
             return; // format change in progress (§3.8)
         }
         auto const lock = lockWriters(); // held elsewhere only to exchange pointers
+        util::Heartbeat::Running const running{_callbackHeartbeat};
 
         auto const tai = frameTimestampTai(video);
         // Interlaced (util/interlace.hpp): frame k from the frame's start
@@ -797,7 +796,6 @@ namespace mxldl::channel
             {
                 return; // a stop does not wait for the grace period
             }
-            _heartbeat.beat();
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
 
@@ -863,6 +861,21 @@ namespace mxldl::channel
 
     void InputChannel::housekeeping()
     {
+        bool const known = _supervisorWatch.found();
+        if (_supervisorWatch.hangs())
+        {
+            if (!known)
+            {
+                log::error("channel_supervisor_hangs",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"details", "a call, for example of the driver, does not return: no start, format change or switch until it does"},
+                    });
+                setState(State::Degraded);
+            }
+            return;
+        }
         if (!_streamingUp.load() || !_capture)
         {
             return;
