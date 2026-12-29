@@ -85,6 +85,8 @@ RUN --mount=type=tmpfs,target=/dev/shm cmake -S /src -B /src/build -G Ninja \
         -DMXL_DECKLINK_USE_PREBUILT_WEBUI=ON \
     && cmake --build /src/build -j"$(nproc)" \
     && LD_LIBRARY_PATH=/opt/mxl/lib /src/build/unit-tests
+COPY --from=webui /web/node_modules/vue/LICENSE /web/node_modules/vue/package.json /tmp/vue/
+RUN /src/docker/licenses.sh texts /licenses
 
 # ---------------------------------------------------------------------------
 FROM ubuntu:24.04 AS runtime
@@ -111,6 +113,11 @@ RUN if [ -n "${DESKTOPVIDEO_DEB_URL}" ]; then \
 COPY --from=build /opt/mxl/lib/ /usr/local/lib/
 COPY --from=build /src/build/mxl-decklink /usr/local/bin/mxl-decklink
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+# The list of everything the image ships, and the licence texts of what is not an Ubuntu package.
+COPY --from=build /licenses/ /usr/share/doc/
+RUN --mount=type=bind,source=docker/licenses.sh,target=/licenses.sh \
+    (cat /usr/share/doc/components.md && bash /licenses.sh packages) > /usr/share/doc/mxl-decklink/THIRD_PARTY_LICENSES.md \
+    && rm /usr/share/doc/components.md
 RUN ldconfig && chmod +x /usr/local/bin/entrypoint.sh
 
 # Non-root (platform uid/gid 1000). Ubuntu 24.04 already has uid/gid 1000
