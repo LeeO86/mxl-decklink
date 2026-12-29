@@ -329,6 +329,51 @@ TEST_CASE("cpu pin list parsing")
     CHECK_THROWS_AS(config::loadConfig(envOf(vars)), config::ConfigError);
 }
 
+TEST_CASE("yes/no settings are read in any case, anything else is an error that names the setting")
+{
+    auto vars = minimalMultiChannel();
+    for (auto const* on : {"true", "True", "TRUE", "1", "yes", "Yes", "ON"})
+    {
+        vars["CH0_VIDEO_ANC_ENABLE"] = "off";
+        vars["MXL_CLEANUP_ON_EXIT"] = on;
+        CHECK(config::loadConfig(envOf(vars)).cleanupOnExit);
+    }
+    for (auto const* off : {"False", "0", "No", "OFF"})
+    {
+        vars["MXL_CLEANUP_ON_EXIT"] = off;
+        CHECK_FALSE(config::loadConfig(envOf(vars)).cleanupOnExit);
+    }
+    vars["MXL_CLEANUP_ON_EXIT"] = "maybe";
+    CHECK_THROWS_WITH_AS(config::loadConfig(envOf(vars)), "MXL_CLEANUP_ON_EXIT: not a boolean: 'maybe'", config::ConfigError);
+}
+
+TEST_CASE("MXL_HISTORY_DURATION_NS and STATE_DIR are second names; two different values are an error")
+{
+    auto vars = minimalMultiChannel();
+    vars["MXL_HISTORY_DURATION_NS"] = "500000000";
+    vars["STATE_DIR"] = "/state";
+    auto const cfg = config::loadConfig(envOf(vars));
+    CHECK(cfg.historyDurationNs == 500'000'000ULL);
+    CHECK(cfg.configDir == "/state");
+
+    vars["MXL_HISTORY_DURATION_MS"] = "500";
+    vars["CONFIG_DIR"] = "/state/";
+    CHECK(config::loadConfig(envOf(vars)).historyDurationNs == 500'000'000ULL);
+    vars["MXL_HISTORY_DURATION_MS"] = "200";
+    CHECK_THROWS_AS(config::loadConfig(envOf(vars)), config::ConfigError);
+    vars["MXL_HISTORY_DURATION_MS"] = ""; // empty = not set
+    vars["CONFIG_DIR"] = "";
+    CHECK(config::loadConfig(envOf(vars)).historyDurationNs == 500'000'000ULL);
+    vars["CONFIG_DIR"] = "/config";
+    CHECK_THROWS_AS(config::loadConfig(envOf(vars)), config::ConfigError);
+    vars["CONFIG_DIR"] = "";
+    for (auto const* wrong : {"999999", "60000000001", "1s"})
+    {
+        vars["MXL_HISTORY_DURATION_NS"] = wrong;
+        CHECK_THROWS_AS(config::loadConfig(envOf(vars)), config::ConfigError);
+    }
+}
+
 TEST_CASE("platform setting aliases and NMOS defaults")
 {
     auto vars = minimalMultiChannel();

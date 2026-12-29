@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 jobs:
   build-and-test:
@@ -90,3 +91,6 @@ jobs:
 
       - name: Platform lifecycle (ready, deregister, domain cleanup)
         run: LD_LIBRARY_PATH=/opt/mxl/lib tests/integration/platform-lifecycle.sh build/mxl-decklink
+
+      - name: NMOS senders (master_enable, null and foreign parameters, start errors)
+        run: LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/integration/senders.py build/mxl-decklink

@@ -11,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <queue>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -217,6 +218,7 @@ namespace mxldl::nmosnode
 
         std::mutex flowMu;
         std::map<std::string, std::string> flowByLeg;
+        std::map<std::string, std::set<std::string>> formerFlows; // by leg: the ids it wrote before its last format changes
 
         /// §7.7: saved /active endpoints (null when NMOS_RESUME_CONNECTIONS
         /// is false), and what the restore made of them, for the /active of
@@ -297,6 +299,54 @@ namespace mxldl::nmosnode
             {
                 flowByLeg[legId] = flowId;
             }
+        }
+
+        /// The flow a sender writes, or wrote before a format change that came
+        /// while the request was under way.
+        bool ownFlow(std::string const& legId, std::string const& flowId)
+        {
+            std::lock_guard const lock{flowMu};
+            auto const it = flowByLeg.find(legId);
+            return (it != flowByLeg.end() && it->second == flowId) || formerFlows[legId].contains(flowId);
+        }
+
+        void forgetFormerFlows(std::string const& legId)
+        {
+            std::lock_guard const lock{flowMu};
+            formerFlows.erase(legId);
+        }
+
+        // Who asked: the log lines sender_enabled and sender_disabled name the client.
+        std::mutex clientMu;
+        std::uint64_t requests = 0;
+        std::map<std::string, std::pair<std::uint64_t, std::string>> clients; // by sender id, "" = a bulk request
+
+        void rememberClient(std::string path, std::string const& address)
+        {
+            for (auto at = path.find("//"); at != std::string::npos; at = path.find("//"))
+            {
+                path.erase(at, 1);
+            }
+            std::string const single = "/single/senders/";
+            auto const at = path.find(single);
+            auto const id = at != std::string::npos ? path.substr(at + single.size(), 36) : std::string{};
+            if (isSender(id) || path.find("/bulk/senders") != std::string::npos)
+            {
+                std::lock_guard const lock{clientMu};
+                clients[id] = {++requests, address};
+            }
+        }
+
+        std::string clientOf(std::string const& senderId)
+        {
+            std::lock_guard const lock{clientMu};
+            return std::max(clients[""], clients[senderId]).second;
+        }
+
+        /// null is a request for the own value, like "auto".
+        static bool isOpen(web::json::value const& params, utility::string_t const& name)
+        {
+            return params.has_field(name) && (params.at(name).is_null() || (params.at(name).is_string() && params.at(name).as_string() == U("auto")));
         }
 
         bool isSender(std::string const& legId) const
@@ -711,7 +761,13 @@ namespace mxldl::nmosnode
                 resource.data[U("version")] = version;
             });
             nmos::modify_resource(model->connection_resources, us(leg.id), [&](nmos::resource& resource) {
-                resource.data[U("active")][U("transport_params")][0][U("mxl_flow_id")] = web::json::value::string(us(flowId));
+                auto& active = resource.data[U("active")][U("transport_params")][0][U("mxl_flow_id")];
+                auto& staged = resource.data[U("staged")][U("transport_params")][0][U("mxl_flow_id")];
+                if (staged == active)
+                {
+                    staged = web::json::value::string(us(flowId)); // not a value that a controller staged for later
+                }
+                active = web::json::value::string(us(flowId));
                 resource.data[U("version")] = version;
             });
         }
@@ -729,6 +785,10 @@ namespace mxldl::nmosnode
             for (auto const& leg : legs)
             {
                 auto const flowId = leg.sender && leg.channelIndex == channelIndex ? configuredFlow(cfgs, leg.id) : std::nullopt;
+                if (flowId)
+                {
+                    forgetFormerFlows(leg.id);
+                }
                 if (!flowId || *flowId == currentFlow(leg.id))
                 {
                     continue;
@@ -781,6 +841,7 @@ namespace mxldl::nmosnode
                 bool const newFlow = haveFlow && leg.initialFlowId != (leg.sender ? currentFlow(leg.id) : configuredFlow(cfg.channels, leg.id));
                 if (newFlow && leg.sender)
                 {
+                    forgetFormerFlows(leg.id);
                     replaceFlow(leg, leg.initialFlowId, nominalMode(*ch));
                 }
                 if (newFlow || on != before.masterEnable)
@@ -792,14 +853,25 @@ namespace mxldl::nmosnode
                         activation.flowId = leg.initialFlowId;
                     }
                     nmos::modify_resource(model->connection_resources, us(leg.id), [&](nmos::resource& resource) {
-                        for (auto const* endpoint : {U("active"), U("staged")})
-                        {
-                            auto& data = resource.data[endpoint];
-                            data[U("master_enable")] = value::boolean(on);
-                            data[leg.sender ? U("receiver_id") : U("sender_id")] = value::null();
-                            data[U("transport_params")][0][U("mxl_domain_id")] = value::string(us(activation.domainId));
-                            data[U("transport_params")][0][U("mxl_flow_id")] = activation.flowId ? value::string(us(*activation.flowId)) : value::null();
-                        }
+                        auto& active = resource.data[U("active")];
+                        auto& staged = resource.data[U("staged")];
+                        // /staged follows, but not where a controller staged
+                        // something else (a switch for later).
+                        auto const set = [](value& now, value& next, value const& to) {
+                            if (next == now)
+                            {
+                                next = to;
+                            }
+                            now = to;
+                        };
+                        auto const peer = leg.sender ? U("receiver_id") : U("sender_id");
+                        set(active[U("master_enable")], staged[U("master_enable")], value::boolean(on));
+                        set(active[peer], staged[peer], value::null());
+                        auto& activeParams = active[U("transport_params")][0];
+                        auto& stagedParams = staged[U("transport_params")][0];
+                        set(activeParams[U("mxl_domain_id")], stagedParams[U("mxl_domain_id")], value::string(us(activation.domainId)));
+                        set(activeParams[U("mxl_flow_id")], stagedParams[U("mxl_flow_id")],
+                            activation.flowId ? value::string(us(*activation.flowId)) : value::null());
                         resource.data[U("version")] = version;
                     });
                     nmos::modify_resource(model->node_resources, us(leg.id), [&](nmos::resource& resource) {
@@ -875,6 +947,11 @@ namespace mxldl::nmosnode
                 {
                     continue;
                 }
+                if (auto const former = currentFlow(leg.id); former != flowId)
+                {
+                    std::lock_guard const flowLock{flowMu};
+                    formerFlows[leg.id].insert(former);
+                }
                 replaceFlow(leg, flowId, mode);
             }
             model->notify();
@@ -906,6 +983,21 @@ namespace mxldl::nmosnode
             }
         }
 
+        bool senderOn(std::vector<config::ChannelConfig> const& cfgs, std::string const& legId) const
+        {
+            for (auto const& leg : legs)
+            {
+                for (auto const& ch : cfgs)
+                {
+                    if (leg.id == legId && ch.index == leg.channelIndex)
+                    {
+                        return legActive(leg, ch);
+                    }
+                }
+            }
+            return false;
+        }
+
         void runJob(Job const& job)
         {
             auto cfgs = channels.channelConfigs();
@@ -913,7 +1005,8 @@ namespace mxldl::nmosnode
             auto const known = knownDomains();
             auto activation = job.activation;
             bool const sender = isSender(activation.legId);
-            if (sender && activation.flowId && *activation.flowId == currentFlow(activation.legId))
+            bool const own = sender && activation.flowId && ownFlow(activation.legId, *activation.flowId);
+            if (own)
             {
                 // The flow it writes now. After a format change that id is
                 // derived from the configured one, which stays.
@@ -934,6 +1027,7 @@ namespace mxldl::nmosnode
                 log::error("nmos_activation_rejected", {{"leg", job.activation.legId}, {"details", *err}});
                 return;
             }
+            bool const wasOn = sender && senderOn(channels.channelConfigs(), activation.legId);
             auto const applied = channels.applyChannels(cfgs);
             if (std::holds_alternative<std::string>(applied))
             {
@@ -948,6 +1042,11 @@ namespace mxldl::nmosnode
                         {"domain_id", job.activation.domainId},
                         {"flow_id", job.activation.flowId.value_or("")},
                     });
+                if (sender && wasOn != activation.masterEnable)
+                {
+                    log::info(activation.masterEnable ? "sender_enabled" : "sender_disabled",
+                        {{"sender", activation.legId}, {"client", clientOf(activation.legId)}});
+                }
                 for (auto const index : std::get<channel::ChannelManager::ApplyResult>(applied).restarted)
                 {
                     senderFlowsRestarted(cfgs, index);
@@ -958,6 +1057,22 @@ namespace mxldl::nmosnode
                     {
                         auto lock = model->write_lock();
                         cfg.channels = cfgs;
+                        // The request named the flow of before a format change.
+                        if (auto const now = currentFlow(activation.legId); own && now != *job.activation.flowId)
+                        {
+                            nmos::modify_resource(model->connection_resources, us(activation.legId), [&](nmos::resource& resource) {
+                                for (auto const* endpoint : {U("active"), U("staged")})
+                                {
+                                    auto& flow = resource.data[endpoint][U("transport_params")][0][U("mxl_flow_id")];
+                                    if (flow == web::json::value::string(us(*job.activation.flowId)))
+                                    {
+                                        flow = web::json::value::string(us(now));
+                                    }
+                                }
+                                resource.data[U("version")] = web::json::value::string(nmos::make_version());
+                            });
+                            model->notify();
+                        }
                     }
                 }
                 saveActivation(job, known);
@@ -1086,8 +1201,7 @@ namespace mxldl::nmosnode
             {
                 activation.domainId = sender ? primaryDomainId : resolveReceiverDomain(activation.flowId.value_or(""));
             }
-            auto const& flow = staged.at(U("transport_params")).at(0).at(U("mxl_flow_id"));
-            if (sender && flow.is_string() && flow.as_string() == U("auto"))
+            if (sender && isOpen(staged.at(U("transport_params")).at(0), U("mxl_flow_id")))
             {
                 activation.flowId = currentFlow(activation.legId);
             }
@@ -1221,6 +1335,13 @@ namespace mxldl::nmosnode
                                               }
                                               auto& legParams = params.at(0);
                                               bool const sender = resource.type == nmos::types::sender;
+                                              for (auto const* name : {U("mxl_domain_id"), U("mxl_flow_id")})
+                                              {
+                                                  if (isOpen(legParams, name) && (sender || name == utility::string_t(U("mxl_domain_id"))))
+                                                  {
+                                                      legParams[name] = web::json::value::string(U("auto"));
+                                                  }
+                                              }
                                               nmos::details::resolve_auto(legParams, U("mxl_domain_id"), [&] {
                                                   if (sender)
                                                   {
@@ -1256,6 +1377,17 @@ namespace mxldl::nmosnode
                                           })
                                           .on_set_transportfile([](nmos::resource const&, nmos::resource const&, web::json::value& transportFile) {
                                               transportFile = web::json::value::null();
+                                          })
+                                          // Not an authorization, everything is allowed: the only hook that sees the client of a request.
+                                          .on_validate_authorization([this](nmos::experimental::scope const&) -> web::http::experimental::listener::route_handler {
+                                              return [this](web::http::http_request request, web::http::http_response, utility::string_t const&,
+                                                         web::http::experimental::listener::route_parameters const&) {
+                                                  if (request.method() == web::http::methods::PATCH || request.method() == web::http::methods::POST)
+                                                  {
+                                                      rememberClient(su(request.request_uri().path()), su(request.remote_address()));
+                                                  }
+                                                  return pplx::task_from_result(true);
+                                              };
                                           })
                                           .on_registration_changed([this](web::uri const& registrationUri) {
                                               isRegistered.store(!registrationUri.is_empty());

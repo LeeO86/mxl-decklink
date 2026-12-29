@@ -129,6 +129,9 @@ namespace mxldl::channel
         , _subDevice(subDevice)
         , _domain(domain)
         , _cardIdLabel(std::move(cardIdLabel))
+        , _heartbeat("output channel " + std::to_string(chCfg.index))
+        , _videoCallbackHeartbeat("video callback of channel " + std::to_string(chCfg.index))
+        , _audioCallbackHeartbeat("audio callback of channel " + std::to_string(chCfg.index))
     {
         _status.setActiveVideoFlowId(_cfg.videoFlowId.toString());
         _status.flowsReady.store(true);
@@ -156,6 +159,12 @@ namespace mxldl::channel
         char const* const stallsHelp = "Output source stalls: an MXL flow stopped getting new grains or samples";
         _stallsVideo = &metrics.counter("mxl_decklink_source_stalls_total", stallsHelp, withLabel("essence", "video"));
         _stallsAudio = &metrics.counter("mxl_decklink_source_stalls_total", stallsHelp, withLabel("essence", "audio"));
+        for (std::size_t i = 0; _cfg.audioEnable && i < _cfg.audioFlows.size(); ++i)
+        {
+            _missingSamples.push_back(&metrics.counter("mxl_decklink_input_missing_samples_total",
+                "Output: samples per channel that an audio flow did not give in time (played as silence or skipped)",
+                withLabel("input", ("audio" + std::to_string(_cfg.audioFlows[i].index)).c_str())));
+        }
         _framesLate = &metrics.counter("mxl_decklink_frames_late_total", "Frames displayed late", labels);
         _reconnectTotal = &metrics.counter("mxl_decklink_reconnect_total", "Channel reconnect attempts", labels);
         _flowReopens = &metrics.counter("mxl_decklink_flow_reopens_total", "MXL flows re-created by their writer; the reader was re-opened", labels);
@@ -246,9 +255,11 @@ namespace mxldl::channel
                 return;
             }
 
+            _heartbeat.beat();
             followLiveFlows();
             if (!_streamingUp.load())
             {
+                _heartbeat.rest(); // a start may take long
                 if (attempt > 0)
                 {
                     _reconnectTotal->inc();
@@ -297,6 +308,7 @@ namespace mxldl::channel
             superviseStalls();
             waitForWork(std::chrono::milliseconds(100));
         }
+        _heartbeat.rest();
     }
 
     void OutputChannel::probeStreamTime()
@@ -438,6 +450,7 @@ namespace mxldl::channel
                     {
                         slot.reader = std::make_unique<mxlbridge::AudioReader>(readerDomain(readerPath(afCfg.readerDomainPath, afCfg.readerDomainId, afCfg.flowId)), afCfg.flowId.toString());
                         slot.config = slot.reader->configInfo();
+                        slot.missingSamples = _missingSamples[_audioFlows.size()];
                     }
                     // Nil UUID = unassigned: mapped DeckLink channels stay silent.
                     _audioFlows.push_back(std::move(slot));
@@ -668,6 +681,7 @@ namespace mxldl::channel
                 {
                     _audioEndFrame = _nextGrainIndex;
                 }
+                _audioPlayedEnd = 0;
             }
 
             // Grains the source does not have (older than a new mirror, or a
@@ -1127,6 +1141,7 @@ namespace mxldl::channel
     void OutputChannel::onFrameCompleted(std::uint64_t /*frameId*/, dl::CompletionResult result)
     {
         auto const deliveredNs = steadyNowNs(); // before the lock: when the card called
+        util::Heartbeat::Running const running{_videoCallbackHeartbeat};
         std::lock_guard const callbackLock{_callbackMutex};
         if (!_playing.load())
         {
@@ -1220,8 +1235,33 @@ namespace mxldl::channel
         return _readDeadlineNs > now ? std::min(_readDeadlineNs - now, _frameWaitNs) : 0;
     }
 
+    void OutputChannel::countMissing(AudioFlowReader& flow, std::uint64_t skipped, std::size_t blockSamples, bool read)
+    {
+        if (flow.missingSamples == nullptr)
+        {
+            return;
+        }
+        auto const known = std::min(skipped, flow.silentSamples);
+        flow.silentSamples -= known;
+        auto missing = skipped - known;
+        if (read)
+        {
+            flow.silentSamples = 0;
+        }
+        else
+        {
+            flow.silentSamples += blockSamples;
+            missing += blockSamples;
+        }
+        if (missing > 0)
+        {
+            flow.missingSamples->inc(static_cast<double>(missing));
+        }
+    }
+
     void OutputChannel::onRenderAudio(bool /*preroll*/)
     {
+        util::Heartbeat::Running const running{_audioCallbackHeartbeat};
         std::lock_guard const callbackLock{_callbackMutex};
         if (_audioFlows.empty() || !_playback)
         {
@@ -1251,6 +1291,7 @@ namespace mxldl::channel
             pcm = _audioScratchInt16.data();
         }
 
+        _audioRead.assign(_audioFlows.size(), false);
         bool anyOk = false;
         bool tooEarly = false;
         bool tooLate = false;
@@ -1271,6 +1312,7 @@ namespace mxldl::channel
                 markAudioFlowInvalid(slot);
                 continue;
             }
+            _audioRead[slot] = status == MXL_STATUS_OK;
             auto const now = steadyNowNs();
             auto const head = af.reader->headIndex();
             noteHead(head, now, af.lastHead, af.headChangeNs);
@@ -1317,6 +1359,13 @@ namespace mxldl::channel
             // sample index stays on the video's TAI grid, so audio is in sync
             // again when a stalled source resumes.
             _playback->scheduleAudio(pcm, static_cast<std::uint32_t>(blockSamples));
+            auto const blockStart = blockEnd - blockSamples;
+            auto const skipped = _audioPlayedEnd != 0 && blockStart > _audioPlayedEnd ? blockStart - _audioPlayedEnd : 0;
+            for (std::size_t slot = 0; slot < _audioFlows.size(); ++slot)
+            {
+                countMissing(_audioFlows[slot], skipped, blockSamples, _audioRead[slot]);
+            }
+            _audioPlayedEnd = blockEnd;
         }
         else
         {

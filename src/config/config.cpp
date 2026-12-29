@@ -2,7 +2,9 @@
 #include "config.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
+#include <filesystem>
 #include <set>
 #include <unordered_map>
 
@@ -23,7 +25,7 @@ namespace mxldl::config
             throw ConfigError(msg);
         }
 
-        int parseInt(std::string const& name, std::string const& value, long min, long max)
+        long parseLong(std::string const& name, std::string const& value, long min, long max)
         {
             try
             {
@@ -37,7 +39,7 @@ namespace mxldl::config
                 {
                     fail(name + ": value " + std::to_string(v) + " out of range [" + std::to_string(min) + ", " + std::to_string(max) + "]");
                 }
-                return static_cast<int>(v);
+                return v;
             }
             catch (ConfigError const&)
             {
@@ -49,13 +51,20 @@ namespace mxldl::config
             }
         }
 
+        int parseInt(std::string const& name, std::string const& value, long min, long max)
+        {
+            return static_cast<int>(parseLong(name, value, min, max));
+        }
+
         bool parseBool(std::string const& name, std::string const& value)
         {
-            if (value == "true" || value == "1" || value == "yes" || value == "on")
+            std::string lower = value;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (lower == "true" || lower == "1" || lower == "yes" || lower == "on")
             {
                 return true;
             }
-            if (value == "false" || value == "0" || value == "no" || value == "off")
+            if (lower == "false" || lower == "0" || lower == "no" || lower == "off")
             {
                 return false;
             }
@@ -637,6 +646,19 @@ namespace mxldl::config
         };
     }
 
+    std::string configDirectory(EnvReader const& reader)
+    {
+        Env const env{reader};
+        auto const dir = env.get("CONFIG_DIR");
+        auto const other = env.get("STATE_DIR");
+        auto const normal = [](std::string const& path) { return (std::filesystem::path(path) / "").lexically_normal(); };
+        if (dir && other && normal(*dir) != normal(*other))
+        {
+            fail("CONFIG_DIR and STATE_DIR are both set and differ; set only one");
+        }
+        return dir ? *dir : other.value_or("/config");
+    }
+
     char const* sdiLevelName(SdiLevel level)
     {
         switch (level)
@@ -784,6 +806,15 @@ namespace mxldl::config
             int const ms = parseInt("MXL_HISTORY_DURATION_MS", *v, 1, 60'000);
             cfg.historyDurationNs = static_cast<std::uint64_t>(ms) * 1'000'000ULL;
         }
+        if (auto const v = env.get("MXL_HISTORY_DURATION_NS"))
+        {
+            auto const ns = static_cast<std::uint64_t>(parseLong("MXL_HISTORY_DURATION_NS", *v, 1'000'000, 60'000'000'000));
+            if (cfg.historyDurationNs && *cfg.historyDurationNs != ns)
+            {
+                fail("MXL_HISTORY_DURATION_NS and MXL_HISTORY_DURATION_MS are both set and differ; set only one");
+            }
+            cfg.historyDurationNs = ns;
+        }
         if (auto const v = env.get("MXL_TIMESTAMP_SOURCE"))
         {
             if (*v == "hardware")
@@ -914,10 +945,7 @@ namespace mxldl::config
         {
             cfg.nmosQueryPort = cfg.nmosRegistryPort + 1;
         }
-        if (auto const v = env.get("CONFIG_DIR"))
-        {
-            cfg.configDir = *v;
-        }
+        cfg.configDir = configDirectory(reader);
         if (auto const v = env.get("MXL_CLEANUP_ON_EXIT"))
         {
             cfg.cleanupOnExit = parseBool("MXL_CLEANUP_ON_EXIT", *v);

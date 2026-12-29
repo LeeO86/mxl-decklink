@@ -231,6 +231,10 @@ namespace mxldl::config
     /// Reads the real process environment.
     EnvReader systemEnv();
 
+    /// The directory for state: `CONFIG_DIR`, with `STATE_DIR` as its second
+    /// name. Throws ConfigError when both are set and differ.
+    std::string configDirectory(EnvReader const& reader);
+
     /// Parses and validates the full configuration (§4.1–§4.4).
     /// Throws ConfigError on any violation.
     Config loadConfig(EnvReader const& env);

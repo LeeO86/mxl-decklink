@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "health.hpp"
 
+#include "util/heartbeat.hpp"
 #include "util/logging.hpp"
 #include "util/taiclock.hpp"
 
@@ -10,14 +11,7 @@ namespace mxldl::ops
         : _cfg(cfg)
         , _channels(channels)
         , _metrics(metrics)
-    {
-        heartbeat();
-    }
-
-    void HealthService::heartbeat()
-    {
-        _lastHeartbeatTai.store(util::taiNowNs());
-    }
+    {}
 
     void HealthService::setRegistration(std::function<Registration()> registration)
     {
@@ -36,12 +30,27 @@ namespace mxldl::ops
 
     HttpResponse HealthService::livez()
     {
-        // §7.1: healthy while the housekeeping thread was active < 5 s ago.
-        auto const last = _lastHeartbeatTai.load();
-        auto const now = util::taiNowNs();
-        if (now - last > 5'000'000'000ULL)
+        // §7.1: a thread that must move stands still, never a missing input,
+        // registry or controller.
+        std::string stalled;
+        for (auto const& name : util::Heartbeat::stalled())
         {
-            return {503, "text/plain; charset=utf-8", "housekeeping thread stalled\n"};
+            stalled += (stalled.empty() ? "" : ", ") + name;
+        }
+        {
+            std::lock_guard const lock{_stalledMutex};
+            if (stalled != _stalled)
+            {
+                _stalled = stalled;
+                if (!stalled.empty())
+                {
+                    log::error("media_thread_stalled", {{"threads", stalled}, {"details", "did not move for 10 s"}});
+                }
+            }
+        }
+        if (!stalled.empty())
+        {
+            return {503, "text/plain; charset=utf-8", "stalled for 10 s: " + stalled + "\n"};
         }
         return {200, "text/plain; charset=utf-8", "ok\n"};
     }
@@ -120,6 +129,14 @@ namespace mxldl::ops
             body += ",\"reconnects\":" + std::to_string(v.reconnects);
             body += ",\"grains_committed\":" + std::to_string(v.grainsCommitted);
             body += ",\"active_video_flow_id\":\"" + v.activeVideoFlowId + "\"";
+            if (v.cfg.direction == config::Direction::Input)
+            {
+                body += ",\"sender_enabled\":" + std::string(v.cfg.videoMxlActive ? "true" : "false");
+                if (v.cfg.ancEnable)
+                {
+                    body += ",\"anc_sender_enabled\":" + std::string(v.cfg.ancMxlActive ? "true" : "false");
+                }
+            }
             body += ",\"audio\":{";
             body += "\"enabled\":" + std::string(v.cfg.audioEnable ? "true" : "false");
             body += ",\"deck_channel_count\":" + std::to_string(v.cfg.audioChannelCount);
@@ -145,6 +162,10 @@ namespace mxldl::ops
                 body += ",\"flow_id\":\"" + af.flowId.toString() + "\"";
                 body += ",\"channel_count\":" + std::to_string(af.channelCount);
                 body += ",\"unassigned\":" + std::string(af.flowId.isNil() ? "true" : "false");
+                if (v.cfg.direction == config::Direction::Input)
+                {
+                    body += ",\"sender_enabled\":" + std::string(af.mxlActive ? "true" : "false");
+                }
                 body += ",\"map\":[";
                 for (std::size_t i = 0; i < af.deckLinkChannels.size(); ++i)
                 {

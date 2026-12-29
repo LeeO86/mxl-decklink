@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Health endpoints /livez /readyz /statusz and /metrics (SPECIFICATION.md
 // §7.1). Since v1.2 these are served by the consolidated HTTP server on
-// WEB_PORT (ops/webapi.*); this class only provides the responses and the
-// liveness heartbeat.
+// WEB_PORT (ops/webapi.*); this class only provides the responses.
 #pragma once
 
-#include <atomic>
-#include <cstdint>
 #include <functional>
+#include <mutex>
+#include <string>
 
 #include "channel/channel_manager.hpp"
 #include "config/config.hpp"
@@ -20,10 +19,6 @@ namespace mxldl::ops
     {
     public:
         HealthService(config::Config const& cfg, channel::ChannelManager& channels, Registry& metrics);
-
-        /// Updated by the housekeeping thread; /livez requires activity
-        /// within the last 5 seconds (§7.1).
-        void heartbeat();
 
         struct Registration
         {
@@ -44,7 +39,8 @@ namespace mxldl::ops
         config::Config const& _cfg;
         channel::ChannelManager& _channels;
         Registry& _metrics;
-        std::atomic<std::uint64_t> _lastHeartbeatTai{0};
+        std::mutex _stalledMutex;
+        std::string _stalled; // the last answer of /livez, for the log
         std::function<Registration()> _registration;
     };
 }

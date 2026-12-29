@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Housekeeping thread (SPECIFICATION.md §2.5): liveness heartbeat, per-channel
+// Housekeeping thread (SPECIFICATION.md §2.5): watched by /livez, per-channel
 // polls, MXL garbage collection, active-flow info metric.
 #pragma once
 
@@ -9,16 +9,15 @@
 #include "channel/channel_manager.hpp"
 #include "config/config.hpp"
 #include "mxlbridge/domain.hpp"
-#include "ops/health.hpp"
 #include "ops/metrics.hpp"
+#include "util/heartbeat.hpp"
 
 namespace mxldl::ops
 {
     class Housekeeping
     {
     public:
-        Housekeeping(config::Config const& cfg, channel::ChannelManager& channels, mxlbridge::Domain& domain, HealthService& health,
-            Registry& metrics);
+        Housekeeping(config::Config const& cfg, channel::ChannelManager& channels, mxlbridge::Domain& domain, Registry& metrics);
         ~Housekeeping();
 
         void start();
@@ -30,9 +29,9 @@ namespace mxldl::ops
         config::Config const& _cfg;
         channel::ChannelManager& _channels;
         mxlbridge::Domain& _domain;
-        HealthService& _health;
         Registry& _metrics;
         std::atomic<bool> _running{false};
         std::thread _thread;
+        util::Heartbeat _heartbeat{"housekeeping"};
     };
 }

@@ -8,12 +8,10 @@
 
 namespace mxldl::ops
 {
-    Housekeeping::Housekeeping(config::Config const& cfg, channel::ChannelManager& channels, mxlbridge::Domain& domain, HealthService& health,
-        Registry& metrics)
+    Housekeeping::Housekeeping(config::Config const& cfg, channel::ChannelManager& channels, mxlbridge::Domain& domain, Registry& metrics)
         : _cfg(cfg)
         , _channels(channels)
         , _domain(domain)
-        , _health(health)
         , _metrics(metrics)
     {}
 
@@ -46,11 +44,10 @@ namespace mxldl::ops
         std::map<int, Labels> activeFlow; // per channel: the series that is 1
         while (_running.load())
         {
-            _health.heartbeat();
-            _channels.housekeeping();
+            _heartbeat.beat();
 
             // §3.8: publish the active video flow UUID as an info metric.
-            for (auto const& v : _channels.channels())
+            for (auto const& v : _channels.housekeeping())
             {
                 Labels labels = {
                     {"channel_index", std::to_string(v.cfg.index)},
@@ -59,14 +56,15 @@ namespace mxldl::ops
                     {"flow_id", v.activeVideoFlowId},
                 };
                 auto const flowGauge = [this](Labels const& l) -> Gauge& {
-                    return _metrics.gauge("mxl_decklink_active_video_flow_id", "Active video flow UUID (info metric: 1 = active, 0 = a former flow)", l);
+                    return _metrics.gauge("mxl_decklink_active_video_flow_id", "Active video flow UUID (info metric: 1 = active, 0 = a former flow or its sender is off)", l);
                 };
                 auto& last = activeFlow[v.cfg.index];
                 if (!last.empty() && last != labels)
                 {
                     flowGauge(last).set(0.0);
                 }
-                flowGauge(labels).set(1.0);
+                bool const written = v.cfg.direction == config::Direction::Output || v.cfg.videoMxlActive;
+                flowGauge(labels).set(written ? 1.0 : 0.0);
                 last = std::move(labels);
             }
 
@@ -79,5 +77,6 @@ namespace mxldl::ops
 
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
+        _heartbeat.rest();
     }
 }

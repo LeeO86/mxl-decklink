@@ -19,6 +19,14 @@ function fmtUptime(s) {
   return `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m ${s % 60}s`;
 }
 
+const OFF_BY_NMOS = { text: "off by NMOS", kind: "init" }; // IS-05 master_enable false
+
+// Labels that more than one channel has.
+const sameLabels = computed(() => {
+  const labels = (status.value?.channels ?? []).map((c) => c.label);
+  return [...new Set(labels.filter((l, i) => labels.indexOf(l) !== i))];
+});
+
 function audioSummary(c) {
   const a = c.audio;
   if (!a || !a.enabled) return { text: "off", kind: "off" };
@@ -38,6 +46,7 @@ function mapLabel(map) {
 
 function flowMxlPill(f) {
   if (f.unassigned) return { text: "unassigned", kind: "off" };
+  if (f.sender_enabled === false) return OFF_BY_NMOS;
   if (!f.mxl_present) return { text: "missing", kind: "failed" };
   return f.mxl_active ? { text: "live", kind: "on" } : { text: "idle", kind: "off" };
 }
@@ -115,6 +124,10 @@ onUnmounted(() => clearInterval(timer));
 
     <div class="panel" style="margin-top:.9rem">
       <h3>Channels</h3>
+      <p v-if="sameLabels.length" class="note">
+        <Pill text="same label" kind="degraded" />
+        More than one channel is called {{ sameLabels.join(", ") }}: they cannot be told apart in the logs and in NMOS.
+      </p>
       <table>
         <thead>
           <tr>
@@ -143,7 +156,11 @@ onUnmounted(() => clearInterval(timer));
             <td>{{ c.frames_repeated ?? 0 }}</td>
             <td>{{ c.grains_committed }}</td>
             <td>{{ c.reconnects }}</td>
-            <td><code>{{ c.active_video_flow_id.slice(0, 8) }}…</code></td>
+            <td>
+              <code>{{ c.active_video_flow_id.slice(0, 8) }}…</code>
+              <Pill v-if="c.sender_enabled === false" :text="OFF_BY_NMOS.text" :kind="OFF_BY_NMOS.kind" />
+              <Pill v-if="c.anc_sender_enabled === false" text="ANC off by NMOS" :kind="OFF_BY_NMOS.kind" />
+            </td>
           </tr>
         </tbody>
       </table>

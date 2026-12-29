@@ -212,6 +212,25 @@ TEST_CASE("default config file lives under CONFIG_DIR")
     CHECK(store.effectiveValue("CH0_LABEL") == "cam");
 }
 
+TEST_CASE("a setting with two names: the environment wins over the file under either name, STATE_DIR holds the file")
+{
+    TempDir tmp;
+    auto env = baseEnv("");
+    env.erase("MXL_CONFIG_FILE");
+    env["STATE_DIR"] = tmp.path.string();
+    {
+        ConfigStore store(envOf(env));
+        CHECK(*store.filePath() == tmp.path.string() + "/mxl-decklink.json");
+        REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"MXL_HISTORY_DURATION_MS", "300"}})));
+        CHECK(std::holds_alternative<std::string>(store.update({{"MXL_HISTORY_DURATION_NS", "400000000"}}))); // both, different
+    }
+    env["MXL_HISTORY_DURATION_NS"] = "500000000";
+    ConfigStore store(envOf(env));
+    CHECK(store.effectiveConfig().historyDurationNs == 500'000'000ULL);
+    CHECK(std::holds_alternative<std::string>(store.update({{"MXL_HISTORY_DURATION_MS", "250"}})));
+    CHECK(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"MXL_HISTORY_DURATION_MS", std::nullopt}})));
+}
+
 TEST_CASE("global part comparison drives restart_required (§7.5.3)")
 {
     TempDir tmp;
