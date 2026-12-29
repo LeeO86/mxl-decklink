@@ -55,6 +55,14 @@ namespace mxldl::mxlbridge
             return it->second.get<std::string>();
         }
 
+        /// An id in the form MXL and NMOS write it: capital letters are the
+        /// same UUID.
+        std::string canonicalId(std::string const& id)
+        {
+            auto const uuid = util::parseUuid(id);
+            return uuid ? uuid->toString() : id;
+        }
+
         bool isTmpfsPath(fs::path const& p)
         {
             bool tmpfs = false;
@@ -154,6 +162,10 @@ namespace mxldl::mxlbridge
                 if (auto const def = readJsonObject(dir / kDomainDefFile))
                 {
                     info.id = getString(*def, "id");
+                    if (info.id)
+                    {
+                        info.id = canonicalId(*info.id);
+                    }
                     info.label = getString(*def, "label");
                     info.description = getString(*def, "description");
                 }
@@ -346,7 +358,7 @@ namespace mxldl::mxlbridge
     {
         fs::path const dir(domainPath);
         auto const def = readJsonObject(dir / kDomainDefFile);
-        if (!def || getString(*def, "id") != id)
+        if (!def || canonicalId(getString(*def, "id").value_or("")) != canonicalId(id))
         {
             return "domain_def.json no longer has the id " + id;
         }
@@ -469,7 +481,7 @@ namespace mxldl::mxlbridge
             {
                 throw std::runtime_error("domain_def.json in " + dir.string() + " has no usable id; refusing to overwrite it");
             }
-            if (spec.id && *spec.id != *id)
+            if (spec.id && canonicalId(*spec.id) != canonicalId(*id))
             {
                 throw std::runtime_error("domain_id_mismatch: " + dir.string() + " already has id " + *id + " (configured " + *spec.id + ")");
             }
@@ -481,7 +493,7 @@ namespace mxldl::mxlbridge
                     opts << "{\n  \"" << kHistoryOption << "\": " << *spec.historyDurationNs << "\n}\n";
                 }
             }
-            return *id;
+            return canonicalId(*id);
         }
 
         std::string id = spec.id.value_or("");

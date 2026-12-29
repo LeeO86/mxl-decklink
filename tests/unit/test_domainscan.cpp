@@ -126,6 +126,20 @@ TEST_CASE("flow listing parses descriptors and reports inactive flows")
     CHECK(audio.rateNumerator == 48000);
 }
 
+TEST_CASE("a domain id in capital letters is the same id; another id is refused and nothing is written")
+{
+    TempRoot root;
+    std::string const id = "abcdef11-1111-4111-8111-111111111111";
+    auto const dir = root.path / "dom";
+    write(dir / "domain_def.json", R"({"id":"ABCDEF11-1111-4111-8111-111111111111"})");
+    CHECK(adoptOutputDomain({dir.string(), id, std::nullopt}) == id);
+    CHECK(scanDomains(root.path.string()).at(0).id == id);
+    CHECK_THROWS_WITH_AS((void)adoptOutputDomain({dir.string(), "22222222-2222-4222-8222-222222222222", 200'000'000ULL}),
+        doctest::Contains("domain_id_mismatch:"), std::runtime_error);
+    CHECK_FALSE(fs::exists(dir / "options.json"));
+    CHECK_FALSE(removeOutputDomain(dir.string(), id));
+}
+
 TEST_CASE("clean-up removes only the own domain")
 {
     TempRoot root;

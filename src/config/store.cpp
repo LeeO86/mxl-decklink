@@ -20,7 +20,13 @@ namespace mxldl::config
         /// v1.1 schema exclusively.
         bool isEnvOnlyKey(std::string const& key)
         {
-            return key == "MXL_CONFIG_FILE" || key == "CONFIG_DIR";
+            return key == "MXL_CONFIG_FILE" || key == "CONFIG_DIR" || key == "STATE_DIR";
+        }
+
+        /// The second name of a setting that has two.
+        std::string otherName(std::string const& key)
+        {
+            return key == "MXL_HISTORY_DURATION_MS" ? "MXL_HISTORY_DURATION_NS" : key == "MXL_HISTORY_DURATION_NS" ? "MXL_HISTORY_DURATION_MS" : key;
         }
 
         std::optional<std::string> resolveConfigFile(EnvReader const& env)
@@ -29,9 +35,7 @@ namespace mxldl::config
             {
                 return *p;
             }
-            auto const dir = env("CONFIG_DIR");
-            std::string const root = dir && !dir->empty() ? *dir : "/config";
-            return root + "/mxl-decklink.json";
+            return configDirectory(env) + "/mxl-decklink.json";
         }
     }
 
@@ -125,6 +129,10 @@ namespace mxldl::config
             if (auto const v = env(name); v && !v->empty())
             {
                 return v;
+            }
+            if (auto const v = env(otherName(name)); v && !v->empty())
+            {
+                return std::nullopt; // the environment wins under either name
             }
             if (auto const it = fileLayer.find(name); it != fileLayer.end())
             {
@@ -247,6 +255,10 @@ namespace mxldl::config
             {
                 // §7.5.2: env-supplied settings are immutable through the API.
                 return "key '" + key + "' is set via environment variable and cannot be changed here";
+            }
+            if (auto const v = _env(otherName(key)); value && v && !v->empty())
+            {
+                return "key '" + key + "' is set via environment variable " + otherName(key) + " and cannot be changed here";
             }
         }
 
