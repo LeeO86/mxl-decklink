@@ -8,12 +8,6 @@
 
 namespace mxldl::util
 {
-    std::uint64_t interlacedFrameStart(mxlRational const& frameRate, std::uint64_t arrivalTai)
-    {
-        auto const periodNs = 1'000'000'000ULL * static_cast<std::uint64_t>(frameRate.denominator) / static_cast<std::uint64_t>(frameRate.numerator);
-        return arrivalTai > periodNs ? arrivalTai - periodNs : 0;
-    }
-
     void extractField(std::uint8_t const* frame, std::size_t frameRowBytes, std::uint32_t frameHeight, unsigned parity, std::uint8_t* field,
         std::size_t fieldRowBytes)
     {

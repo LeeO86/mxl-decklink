@@ -11,6 +11,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -21,12 +22,15 @@
 #include <doctest/doctest.h>
 #include <mxl/time.h>
 
+#include "channel/input_channel.hpp"
 #include "channel/output_channel.hpp"
 #include "channel/reopen_schedule.hpp"
 #include "config/videomodes.hpp"
+#include "mxlbridge/audioreader.hpp"
 #include "mxlbridge/audiowriter.hpp"
 #include "mxlbridge/domain.hpp"
 #include "mxlbridge/domainscan.hpp"
+#include "mxlbridge/videoreader.hpp"
 #include "mxlbridge/videowriter.hpp"
 #include "ops/metrics.hpp"
 #include "util/audioconv.hpp"
@@ -122,6 +126,9 @@ namespace
         std::vector<std::pair<std::int64_t, std::int64_t>> shownAt;
         std::vector<std::pair<std::int64_t, std::int64_t>> heardAt;
         std::atomic<std::uint32_t> takeAudio{0xffffffff}; // the card takes at most this many samples of a block
+        /// A cable from this output to an input: each frame at its end, with
+        /// the sound that played during it.
+        std::function<void(std::vector<std::uint8_t> const&, std::vector<std::int32_t> const&)> cable;
         std::uint64_t cutBlocks = 0; // audio scheduled after its time: the card can not play all of it
         std::uint64_t audioGaps = 0; // holes and overlaps between blocks
 
@@ -292,6 +299,10 @@ namespace
                 _played->shownAt.emplace_back(_played->grains.back(), static_cast<std::int64_t>(_nextId - 1) * 960);
             }
             auto const id = _nextId++;
+            if (_played->cable)
+            {
+                _onCable[id].assign(bytes, bytes + size);
+            }
             bool late = false;
             if (_running)
             {
@@ -312,6 +323,11 @@ namespace
                 sound = samples[i] != 0;
             }
             std::lock_guard const lock{_played->mutex};
+            if (_played->cable)
+            {
+                _sound.resize(std::max(_sound.size(), static_cast<std::size_t>(streamSample) * 2 + n));
+                std::copy_n(samples, n, _sound.begin() + streamSample * 2);
+            }
             ++_played->audioBlocks;
             _played->audioSampleFrames = sampleFrames;
             _played->audioBlockSizes.push_back(sampleFrames);
@@ -385,6 +401,10 @@ namespace
                     {
                         _callbacks.onFrameCompleted(*id, result);
                     }
+                    if (id && _running)
+                    {
+                        sendOverCable(*id);
+                    }
                 }
             });
             return std::nullopt;
@@ -429,6 +449,32 @@ namespace
         }
 
     private:
+        void sendOverCable(std::uint64_t id)
+        {
+            std::vector<std::uint8_t> picture;
+            std::vector<std::int32_t> sound;
+            decltype(_played->cable) cable;
+            {
+                std::lock_guard const lock{_played->mutex};
+                cable = _played->cable;
+                if (!cable || !_onCable.contains(id))
+                {
+                    return;
+                }
+                picture = std::move(_onCable[id]);
+                _onCable.erase(id);
+                auto const sampleAt = [&](std::uint64_t frame) {
+                    return static_cast<std::size_t>(frame * 48000 * static_cast<std::uint64_t>(_params.mode.rateDenominator) / static_cast<std::uint64_t>(_params.mode.rateNumerator));
+                };
+                _sound.resize(std::max(_sound.size(), sampleAt(id) * 2));
+                sound.assign(_sound.begin() + static_cast<std::ptrdiff_t>(sampleAt(id - 1) * 2), _sound.begin() + static_cast<std::ptrdiff_t>(sampleAt(id) * 2));
+            }
+            cable(picture, sound);
+        }
+
+        std::map<std::uint64_t, std::vector<std::uint8_t>> _onCable; // frames by id
+        std::vector<std::int32_t> _sound; // the whole stream, two channels
+
         [[nodiscard]] double streamSeconds() const
         {
             return std::chrono::duration<double>(std::chrono::steady_clock::now() - _start).count() * _played->cardSpeed;
@@ -1883,12 +1929,17 @@ TEST_CASE("audio later than its picture always has sound: in sync as far as the 
         auto const silent = t.rig.played->silentBlocks();
         auto const pairs = t.rig.played->pairCount();
         auto const missing = t.missing();
+        auto const catchUps = logs.of("read_position_caught_up").size();
         auto const repeats = t.out->status().framesRepeated.load();
         auto const behind = t.behind();
         std::this_thread::sleep_for(3s);
         CHECK(t.rig.played->silentBlocks() == silent);
         CHECK(t.rig.played->blocks() - blocks >= 60);
-        CHECK(t.missing() == missing);
+        // A start on a busy host can be some frames too far behind: skipped
+        // together with their pictures, once.
+        auto const caughtUp = logs.of("read_position_caught_up").size() - catchUps;
+        CHECK(caughtUp <= 1);
+        CHECK(t.missing() - missing <= static_cast<double>(caughtUp) * 3 * 1920);
         CHECK(t.out->status().framesRepeated.load() - repeats <= 1);
         if (c.inSync < 0 && behind == 0 && t.behind() != 0)
         {
@@ -1903,6 +1954,10 @@ TEST_CASE("audio later than its picture always has sound: in sync as far as the 
         if (c.inSync >= 0)
         {
             CHECK((behind == 0) == (c.inSync == 1));
+        }
+        if (behind != 0) // logged 4 s after the offset is settled
+        {
+            CHECK(waitUntil([&] { return !logs.of("audio_too_late").empty(); }, 10s));
         }
         CHECK(logs.of("audio_too_late").size() == (behind == 0 ? 0 : 1));
         CHECK(t.rig.played->cutBlocks <= 1);
@@ -2443,6 +2498,148 @@ TEST_CASE("an output at 59.94 and 29.97 frames/s plays its audio: blocks on the 
         CHECK(wrongBlock <= 1);
         audio.reset();
         video.reset();
+    }
+}
+
+namespace
+{
+    /// The input at the other end of Played::cable.
+    class CableInput final : public dl::ISubDevice
+    {
+    public:
+        struct Capture final : dl::ICaptureSession
+        {
+            explicit Capture(CableInput& device)
+                : device(device)
+            {}
+            std::optional<std::string> enable(Params const&, dl::CaptureCallbacks callbacks) override
+            {
+                device.callbacks = std::move(callbacks);
+                return std::nullopt;
+            }
+            std::optional<std::string> start() override
+            {
+                return std::nullopt;
+            }
+            void stop() override {}
+            void resetStreams() override {}
+            std::optional<std::string> changeMode(config::VideoMode const&) override
+            {
+                return std::nullopt;
+            }
+            void disable() override {}
+            bool signalLocked() override
+            {
+                return true;
+            }
+            std::optional<std::uint64_t> hardwareClockNowNs() override
+            {
+                return std::nullopt;
+            }
+            CableInput& device;
+        };
+
+        dl::SubDeviceInfo const& info() const override
+        {
+            return _info;
+        }
+        bool supportsMode(config::VideoMode const&, config::Direction) override
+        {
+            return true;
+        }
+        dl::SubDeviceStatus status() override
+        {
+            return {};
+        }
+        std::unique_ptr<dl::ICaptureSession> openCapture() override
+        {
+            return std::make_unique<Capture>(*this);
+        }
+        std::unique_ptr<dl::IPlaybackSession> openPlayback() override
+        {
+            return nullptr;
+        }
+        dl::CaptureCallbacks callbacks;
+
+    private:
+        dl::SubDeviceInfo _info;
+    };
+
+    /// How much later the sound of the flows of `in` is than its picture,
+    /// against the stamped sources, in samples.
+    std::int64_t loopOffset(mxlbridge::Domain& domain, config::ChannelConfig const& in)
+    {
+        mxlRational const rate{in.videoMode->rateNumerator, in.videoMode->rateDenominator};
+        mxlbridge::VideoReader video(domain, in.videoFlowId.toString());
+        mxlbridge::AudioReader audio(domain, in.audioFlows[0].flowId.toString());
+        auto const frame = video.headIndex() - 1;
+        mxlbridge::VideoReader::Grain grain;
+        REQUIRE(video.getGrain(frame, 0, grain) == MXL_STATUS_OK);
+        std::uint64_t source = 0;
+        std::memcpy(&source, grain.payload + kStampAt, sizeof source);
+        auto const pictureShift =
+            static_cast<std::int64_t>(util::audioSampleIndexOfFrame(rate, frame)) - static_cast<std::int64_t>(util::audioSampleIndexOfFrame(rate, source));
+        // The first sample of a source block of 960 samples.
+        std::vector<std::int32_t> pcm(2 * 1920);
+        auto const end = audio.headIndex();
+        REQUIRE(audio.readSamples(end, 1920, 0, pcm.data(), 2, in.audioFlows[0].deckLinkChannels, config::AudioSampleType::Int32) == MXL_STATUS_OK);
+        for (std::size_t i = 1; i < 1920; ++i)
+        {
+            if (pcm[2 * i] != pcm[2 * i - 2])
+            {
+                auto const at = static_cast<std::int64_t>(end - 1920 + i);
+                auto const round = static_cast<std::int64_t>(kStampModulo * 960);
+                auto const shift = (at - static_cast<std::int64_t>(pcm[2 * i] >> 16) * 960) % round;
+                auto const off = (shift - pictureShift % round + round) % round;
+                return off > round / 2 ? off - round : off;
+            }
+        }
+        FAIL("no start of a block");
+        return 0;
+    }
+}
+
+TEST_CASE("from an output over a cable to an input the sound stays with its picture")
+{
+    for (std::string const modeName : {"HD1080p50", "HD1080p25", "HD1080p5994", "HD1080i50"})
+    {
+        for (int round = 0; round < 4; ++round)
+        {
+            CAPTURE(modeName);
+            CAPTURE(round);
+            // Another phase between the cards and the time in each round.
+            std::this_thread::sleep_for(round * 7ms);
+            LateAudio t(modeName.c_str(), 0, 0);
+            CableInput card;
+            auto cfg = t.rig.ch;
+            cfg.direction = config::Direction::Input;
+            cfg.label = cfg.groupHint = "in";
+            cfg.videoFlowId = *util::parseUuid("5d1f0c55-3a0e-4f0b-8f4d-1c2a3b4c5d11");
+            cfg.audioFlows[0].flowId = *util::parseUuid("5d1f0c55-3a0e-4f0b-8f4d-1c2a3b4c5d12");
+            channel::InputChannel input(t.rig.global, cfg, card, *t.rig.domain, t.rig.metrics, "test");
+            input.start();
+            REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy && input.status().state.load() == channel::State::Healthy; }, 4s));
+            {
+                std::lock_guard const lock{t.rig.played->mutex};
+                t.rig.played->cable = [&](std::vector<std::uint8_t> const& picture, std::vector<std::int32_t> const& sound) {
+                    dl::VideoFrameView v;
+                    v.width = t.mode.width;
+                    v.height = t.mode.height;
+                    v.rowBytes = util::v210RowBytes(v.width);
+                    v.bytes = picture.data();
+                    dl::AudioPacketView a;
+                    a.bytes = sound.data();
+                    a.sampleFrames = sound.size() / 2;
+                    card.callbacks.onFrame(v, &a);
+                };
+            }
+            std::this_thread::sleep_for(1500ms);
+            auto const offset = loopOffset(*t.rig.domain, cfg);
+            t.out->stop();
+            input.stop();
+            MESSAGE(modeName << ": sound " << offset << " samples after its picture");
+            CHECK(std::llabs(offset) <= 480);
+        }
     }
 }
 

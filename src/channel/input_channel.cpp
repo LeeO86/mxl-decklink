@@ -600,10 +600,9 @@ namespace mxldl::channel
         util::Heartbeat::Running const running{_callbackHeartbeat};
 
         auto const tai = frameTimestampTai(video);
-        // Interlaced (util/interlace.hpp): frame k from the frame's start
-        // time at the frame rate (the frame arrives one frame period after it
-        // started); its first field goes to grain 2k, the second to 2k + 1.
-        // Progressive: the grain of the arrival time.
+        // Frame k by the time the frame started (util/frameclock.hpp).
+        // Interlaced (util/interlace.hpp): its first field goes to grain 2k,
+        // the second to 2k + 1.
         bool const fields = _currentMode.interlaced;
         mxlRational const frameRate{_currentMode.rateNumerator, _currentMode.rateDenominator};
         if (!_timelineValid.exchange(true))
@@ -611,7 +610,7 @@ namespace mxldl::channel
             _frameClock.reset();
             _audioIndexValid = false;
         }
-        auto const step = _frameClock.next(frameRate, fields ? util::interlacedFrameStart(frameRate, tai) : tai);
+        auto const step = _frameClock.next(frameRate, tai);
         if (step.slip != 0)
         {
             countSlip(step.slip, tai);
@@ -691,12 +690,12 @@ namespace mxldl::channel
         {
             // The samples are counted; where they belong comes from the index
             // of their picture (§3.4). One late timestamp changes nothing.
-            auto const pictureEnd = static_cast<std::int64_t>(util::audioSampleIndexOfFrame(frameRate, step.index));
+            // Frame k has the samples from its start to that of frame k + 1,
+            // less what would lie in the future.
+            auto const wanted = util::audioSampleIndexOfFrame(frameRate, step.index + 1) - static_cast<std::uint64_t>((_frameClock.early() * 48 + 999'999) / 1'000'000);
             if (!_audioIndexValid)
             {
-                mxlRational const audioRate{48000, 1};
-                _nextAudioEndIndex = ::mxlTimestampToIndex(&audioRate, tai);
-                _audioOffset = static_cast<std::int64_t>(_nextAudioEndIndex) - pictureEnd;
+                _nextAudioEndIndex = wanted;
                 _audioOffFrames = 0;
                 _audioSurplus = 0;
                 _audioIndexValid = true;
@@ -704,7 +703,7 @@ namespace mxldl::channel
             else
             {
                 _nextAudioEndIndex += audio->sampleFrames;
-                keepAudioWithPicture(static_cast<std::uint64_t>(pictureEnd + _audioOffset), frameRate, audio->sampleFrames);
+                keepAudioWithPicture(wanted, frameRate, audio->sampleFrames, dropPicture);
             }
             // Samples that are too many are left out at the start of a packet.
             auto const leftOut = std::min<std::size_t>(_audioSurplus, audio->sampleFrames);
@@ -789,7 +788,7 @@ namespace mxldl::channel
         _slipsNotLogged = 0;
     }
 
-    void InputChannel::keepAudioWithPicture(std::uint64_t wanted, mxlRational const& frameRate, std::size_t packetSamples)
+    void InputChannel::keepAudioWithPicture(std::uint64_t wanted, mxlRational const& frameRate, std::size_t packetSamples, bool pictureDropped)
     {
         auto const off = static_cast<std::int64_t>(_nextAudioEndIndex - wanted) - static_cast<std::int64_t>(_audioSurplus);
         auto const distance = static_cast<std::uint64_t>(std::abs(off));
@@ -799,8 +798,9 @@ namespace mxldl::channel
             return;
         }
         // Off for a second: it does not come back by itself (a frame slip, or
-        // a picture and its audio were lost). More than 100 ms: at once.
-        if (distance <= kMaxAudioGap && ++_audioOffFrames < frameRate.numerator / frameRate.denominator)
+        // a picture and its audio were lost). More than 100 ms: at once. So
+        // is the audio of a dropped picture: later it would lie in the future.
+        if (distance <= kMaxAudioGap && !(pictureDropped && off > 0) && ++_audioOffFrames < frameRate.numerator / frameRate.denominator)
         {
             return;
         }
