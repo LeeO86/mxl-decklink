@@ -68,9 +68,55 @@ namespace mxldl::channel
         }
     }
 
+    bool ChannelManager::switchSenders(Entry& entry, config::ChannelConfig const& ch)
+    {
+        if (!entry.input || entry.cfg.audioFlows.size() != ch.audioFlows.size())
+        {
+            return false;
+        }
+        auto switched = entry.cfg;
+        switched.videoMxlActive = ch.videoMxlActive;
+        switched.ancMxlActive = ch.ancMxlActive;
+        for (std::size_t i = 0; i < ch.audioFlows.size(); ++i)
+        {
+            switched.audioFlows[i].mxlActive = ch.audioFlows[i].mxlActive;
+        }
+        if (!(switched == ch))
+        {
+            return false;
+        }
+        entry.cfg = ch;
+        entry.input->setSenders(ch);
+        return true;
+    }
+
+    void ChannelManager::checkLabels()
+    {
+        std::map<std::string, std::string> channels; // by label
+        for (auto const& [idx, entry] : _entries)
+        {
+            auto& list = channels[entry.cfg.label];
+            list += (list.empty() ? "" : ", ") + std::to_string(idx);
+        }
+        std::string duplicates;
+        for (auto const& [label, list] : channels)
+        {
+            if (list.find(',') != std::string::npos)
+            {
+                duplicates += (duplicates.empty() ? "" : "; ") + ("'" + label + "': channels " + list);
+            }
+        }
+        if (duplicates != _duplicateLabels && !duplicates.empty())
+        {
+            log::warn("channel_label_duplicate", {{"details", "channels with the same label: " + duplicates}});
+        }
+        _duplicateLabels = duplicates;
+    }
+
     void ChannelManager::startAll()
     {
         std::lock_guard const lock{_mutex};
+        checkLabels();
         for (auto& [idx, entry] : _entries)
         {
             if (!entry.input && !entry.output)
@@ -164,7 +210,7 @@ namespace mxldl::channel
                 log::info("channel_added", {{"channel_index", ch.index}, {"channel_label", ch.label}});
                 result.added.push_back(ch.index);
             }
-            else if (!(it->second.cfg == ch))
+            else if (!(it->second.cfg == ch) && !switchSenders(it->second, ch))
             {
                 // §7.5.3: restart only the affected channel.
                 log::info("channel_reconfigured", {{"channel_index", ch.index}, {"channel_label", ch.label}});
@@ -178,6 +224,7 @@ namespace mxldl::channel
             }
         }
 
+        checkLabels();
         listener = _channelsChanged;
         }
         if (listener)
@@ -211,9 +258,13 @@ namespace mxldl::channel
         _channelsChanged = std::move(handler);
     }
 
-    void ChannelManager::housekeeping()
+    std::vector<ChannelManager::ChannelView> ChannelManager::housekeeping()
     {
-        std::lock_guard const lock{_mutex};
+        std::unique_lock const lock{_mutex, std::try_to_lock};
+        if (!lock.owns_lock())
+        {
+            return {};
+        }
         for (auto& [idx, entry] : _entries)
         {
             if (entry.input)
@@ -225,11 +276,17 @@ namespace mxldl::channel
                 entry.output->housekeeping();
             }
         }
+        return views();
     }
 
     std::vector<ChannelManager::ChannelView> ChannelManager::channels() const
     {
         std::lock_guard const lock{_mutex};
+        return views();
+    }
+
+    std::vector<ChannelManager::ChannelView> ChannelManager::views() const
+    {
         std::vector<ChannelView> out;
         out.reserve(_entries.size());
         for (auto const& [idx, entry] : _entries)

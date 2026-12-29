@@ -4,10 +4,12 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -20,6 +22,7 @@
 #include "mxlbridge/domain.hpp"
 #include "mxlbridge/videowriter.hpp"
 #include "ops/metrics.hpp"
+#include "util/heartbeat.hpp"
 #include "util/taiclock.hpp"
 
 namespace mxldl::channel
@@ -47,6 +50,12 @@ namespace mxldl::channel
             return _cfg;
         }
 
+        /// Switches the channel's MXL senders to the active flags of `cfg`
+        /// (IS-05 master_enable) while it runs. Only the writers of the
+        /// changed ones are opened or released, by the supervisor thread:
+        /// the capture and the other flows go on.
+        void setSenders(config::ChannelConfig const& cfg);
+
         /// Housekeeping poll (§2.5): updates signal-lock gauge and performs
         /// the hardware-clock rolling recalibration (§3.5).
         void housekeeping();
@@ -68,7 +77,15 @@ namespace mxldl::channel
         {
             config::AudioFlowConfig cfg;
             util::Uuid flowId;
-            std::unique_ptr<mxlbridge::AudioWriter> writer;
+            std::unique_ptr<mxlbridge::AudioWriter> writer; // null while its sender is off
+        };
+
+        /// Which senders are on (master_enable).
+        struct Senders
+        {
+            bool video = true;
+            std::vector<bool> audio; // as ChannelConfig::audioFlows
+            bool anc = true;
         };
 
         void supervisorLoop();
@@ -81,6 +98,16 @@ namespace mxldl::channel
         void createWriters(config::VideoMode const& mode, util::Uuid const& videoId, std::vector<util::Uuid> const& audioIds,
             std::optional<util::Uuid> const& ancId);
         void destroyWriters();
+        /// Opens the writers of the senders that are on and releases the
+        /// others (supervisor thread). Making and removing the files of a
+        /// large flow takes several frames, so it is done without
+        /// _writerMutex. Returns the last error; the other senders go on.
+        std::optional<std::string> syncWriters();
+        void followSenders();
+        std::unique_ptr<mxlbridge::VideoWriter> openVideoWriter() const;
+        std::unique_ptr<mxlbridge::AudioWriter> openAudioWriter(AudioFlowWriter const& flow) const;
+        std::unique_ptr<mxlbridge::AncWriter> openAncWriter() const;
+        void prepareFlow(util::Uuid const& id) const;
 
         config::Config const& _globalCfg;
         config::ChannelConfig _cfg;
@@ -91,13 +118,24 @@ namespace mxldl::channel
         Status _status;
         std::unique_ptr<dl::ICaptureSession> _capture;
 
-        // Writers guarded by _writerMutex against the format-change path; the
-        // hot path takes it uncontended (try_lock) — see handleFrame.
+        // The hot path holds _writerMutex while it writes a frame. Everybody
+        // else only exchanges pointers under it, so it never waits for files.
         std::mutex _writerMutex;
         std::unique_ptr<mxlbridge::VideoWriter> _videoWriter;
         std::vector<AudioFlowWriter> _audioFlows;
         std::unique_ptr<mxlbridge::AncWriter> _ancWriter;
+        /// False before the bring-up and during a format change: frames are
+        /// not counted or written then.
         std::atomic<bool> _writersValid{false};
+        // The flow ids and the mode of the writers (supervisor thread only);
+        // a format change replaces them.
+        util::Uuid _videoFlowId;
+        std::optional<util::Uuid> _ancFlowId;
+
+        std::mutex _sendersMutex;
+        Senders _senders;
+        bool _sendersChanged = false;
+        std::chrono::steady_clock::time_point _writerRetryAt{}; // supervisor thread only; 0 = nothing to retry
 
         config::VideoMode _currentMode{};
         util::HardwareClockCalibrator _hwCalibrator;
@@ -120,6 +158,8 @@ namespace mxldl::channel
 
         std::function<void(int, RuntimeFlows const&)> _runtimeFlows;
         std::thread _supervisor;
+        util::Heartbeat _heartbeat; // of the supervisor
+        util::Heartbeat _callbackHeartbeat;
         std::atomic<bool> _running{false};
         std::atomic<bool> _streamingUp{false};
 
@@ -136,6 +176,9 @@ namespace mxldl::channel
         ops::Gauge* _signalLockGauge = nullptr;
         ops::Gauge* _headIndexGauge = nullptr;
         ops::Gauge* _flowWriterActive = nullptr;
+        ops::Gauge* _videoSenderEnabled = nullptr;
+        std::vector<ops::Gauge*> _audioSenderEnabled; // as ChannelConfig::audioFlows
+        ops::Gauge* _ancSenderEnabled = nullptr;
         ops::Histogram* _commitLatency = nullptr;
         ops::Histogram* _callbackDuration = nullptr;
 

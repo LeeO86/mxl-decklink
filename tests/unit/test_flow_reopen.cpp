@@ -1312,6 +1312,11 @@ TEST_CASE("a source stall repeats the last frame and plays silence without a pre
     REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
     REQUIRE(waitUntil([&] { return rig.played->soundBlocks() >= 10; }, 2s));
 
+    auto const missing = [&] { return rig.counter("mxl_decklink_input_missing_samples_total", "input", "audio1"); };
+    auto const silent = [&] { return static_cast<double>(rig.played->blocks() - rig.played->soundBlocks()) * 960.0; };
+    auto const missingBefore = missing();
+    auto const silentBefore = silent();
+
     video->paused = true;
     audio->paused = true;
     auto const frames = rig.played->frameCount();
@@ -1337,6 +1342,14 @@ TEST_CASE("a source stall repeats the last frame and plays silence without a pre
     CHECK(waitUntil([&] { return out.status().grainsCommitted.load() >= grains + 10; }, 2s));
     CHECK(waitUntil([&] { return rig.played->soundBlocks() >= sound + 10; }, 2s));
     CHECK(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 1s));
+
+    // The silence is counted once, not again when the read position jumps to
+    // the source's new data.
+    CHECK(missing() - missingBefore >= 100 * 960.0);
+    CHECK(missing() - missingBefore == doctest::Approx(silent() - silentBefore).epsilon(0.05));
+    auto const afterStall = missing();
+    std::this_thread::sleep_for(300ms);
+    CHECK(missing() == afterStall);
 
     // No output-side trouble: nothing late (a busy test host may delay a
     // frame or two) or dropped, no preroll reset, and the stall is not a

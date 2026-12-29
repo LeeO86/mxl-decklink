@@ -21,6 +21,7 @@
 #include "mxlbridge/flowsync.hpp"
 #include "mxlbridge/videoreader.hpp"
 #include "ops/metrics.hpp"
+#include "util/heartbeat.hpp"
 
 namespace mxldl::channel
 {
@@ -65,6 +66,8 @@ namespace mxldl::channel
             std::uint64_t lastHead = 0; // head index last seen
             std::uint64_t headChangeNs = 0; // steady ns when lastHead last changed
             mxlFlowConfigInfo config{}; // at bring-up
+            std::uint64_t silentSamples = 0; // of silence played since the last block that was read
+            ops::Counter* missingSamples = nullptr; // null when flow UUID is nil
         };
 
         /// Why a frame was repeated instead of read (§2.4); a label of
@@ -89,6 +92,10 @@ namespace mxldl::channel
         void tearDownStreaming();
         void onFrameCompleted(std::uint64_t frameId, dl::CompletionResult result);
         void onRenderAudio(bool preroll);
+        /// Counts what a flow did not give for the block that is played now:
+        /// silence, and samples the read position jumped over (the silence
+        /// played for them before is not counted twice).
+        static void countMissing(AudioFlowReader& flow, std::uint64_t skipped, std::size_t blockSamples, bool read);
         /// Reads grain `grainIndex` (waiting at most `waitNs`) and schedules
         /// it, or repeats the last frame.
         bool scheduleGrain(std::uint64_t grainIndex, std::uint64_t waitNs);
@@ -213,6 +220,8 @@ namespace mxldl::channel
         // frame's block, so the sample index stays on the TAI grid also when
         // a frame has no whole number of samples (29.97, 59.94).
         std::uint64_t _audioEndFrame = 0;
+        std::uint64_t _audioPlayedEnd = 0; // sample index after the block played last; 0 = none yet
+        std::vector<bool> _audioRead; // per flow: the block of this callback was read
         std::size_t _maxSamplesPerFrame = 0; // largest block (ceil(48000 / frame rate))
 
         // Late/drop rate tracking for preroll reset (§2.4).
@@ -220,6 +229,9 @@ namespace mxldl::channel
         std::uint64_t _recentWindowStart = 0;
 
         std::thread _supervisor;
+        util::Heartbeat _heartbeat; // of the supervisor
+        util::Heartbeat _videoCallbackHeartbeat;
+        util::Heartbeat _audioCallbackHeartbeat;
         std::atomic<bool> _running{false};
         std::atomic<bool> _streamingUp{false};
 
@@ -300,6 +312,7 @@ namespace mxldl::channel
         ops::Counter* _repeatedReadError = nullptr;
         ops::Counter* _stallsVideo = nullptr;
         ops::Counter* _stallsAudio = nullptr;
+        std::vector<ops::Counter*> _missingSamples; // as ChannelConfig::audioFlows
         ops::Gauge* _stateGauge = nullptr;
         ops::Gauge* _realtimeActive = nullptr;
         ops::Gauge* _bufferedVideoGauge = nullptr;

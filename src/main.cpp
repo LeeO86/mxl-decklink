@@ -337,7 +337,7 @@ int main()
             });
         }
 
-        mxldl::ops::Housekeeping housekeeping(cfg, channels, *domain, health, metrics);
+        mxldl::ops::Housekeeping housekeeping(cfg, channels, *domain, metrics);
         housekeeping.start();
 
 #ifdef MXL_DECKLINK_NMOS

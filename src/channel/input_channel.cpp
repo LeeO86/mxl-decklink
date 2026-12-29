@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <stdexcept>
 
 #include <mxl/time.h>
 
@@ -44,6 +45,8 @@ namespace mxldl::channel
         , _subDevice(subDevice)
         , _domain(domain)
         , _cardIdLabel(std::move(cardIdLabel))
+        , _heartbeat("input channel " + std::to_string(chCfg.index))
+        , _callbackHeartbeat("capture callback of channel " + std::to_string(chCfg.index))
     {
         _useHardwareTimestamps.store(globalCfg.timestampSource == config::TimestampSourceCfg::Hardware);
         _status.setActiveVideoFlowId(_cfg.videoFlowId.toString());
@@ -71,6 +74,22 @@ namespace mxldl::channel
             labels);
         _callbackDuration =
             &metrics.histogram("mxl_decklink_callback_duration_seconds", "DeckLink callback duration", ops::Registry::latencyBuckets(), labels);
+
+        auto const senderGauge = [&](std::string const& sender) {
+            auto senderLabels = labels;
+            senderLabels.emplace_back("sender", sender);
+            return &metrics.gauge("mxl_decklink_sender_enabled", "The MXL sender is on (IS-05 master_enable, 0/1)", senderLabels);
+        };
+        _videoSenderEnabled = senderGauge("video");
+        for (std::size_t i = 0; _cfg.audioEnable && i < _cfg.audioFlows.size(); ++i)
+        {
+            _audioSenderEnabled.push_back(senderGauge("audio" + std::to_string(_cfg.audioFlows[i].index)));
+        }
+        if (_cfg.ancEnable)
+        {
+            _ancSenderEnabled = senderGauge("anc");
+        }
+        setSenders(_cfg);
     }
 
     InputChannel::~InputChannel()
@@ -136,8 +155,10 @@ namespace mxldl::channel
         std::size_t attempt = 0;
         while (_running.load())
         {
+            _heartbeat.beat();
             if (!_streamingUp.load())
             {
+                _heartbeat.rest(); // a start may take long
                 if (attempt > 0)
                 {
                     _reconnectTotal->inc();
@@ -175,6 +196,11 @@ namespace mxldl::channel
             if (havePending)
             {
                 performFormatChange();
+                _heartbeat.beat();
+            }
+            if (_streamingUp.load())
+            {
+                followSenders();
             }
 
             // §3.6: reset cycle after prolonged signal loss.
@@ -197,6 +223,7 @@ namespace mxldl::channel
 
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+        _heartbeat.rest();
     }
 
     bool InputChannel::bringUp()
@@ -325,108 +352,195 @@ namespace mxldl::channel
     void InputChannel::createWriters(config::VideoMode const& mode, util::Uuid const& videoId, std::vector<util::Uuid> const& audioIds,
         std::optional<util::Uuid> const& ancId)
     {
-        std::lock_guard const lock{_writerMutex};
-        auto const prepare = [this](util::Uuid const& id) {
-            mxlbridge::prepareOwnFlow({_globalCfg.domainPath,
-                                          _globalCfg.outputDomainId.empty() ? std::nullopt : std::optional<std::string>(_globalCfg.outputDomainId),
-                                          _globalCfg.historyDurationNs},
-                id.toString());
-        };
-
-        if (_cfg.videoMxlActive && !videoId.isNil())
+        _currentMode = mode;
+        _videoFlowId = videoId;
+        _ancFlowId = ancId;
+        std::vector<AudioFlowWriter> audioFlows;
+        for (std::size_t i = 0; _cfg.audioEnable && i < _cfg.audioFlows.size(); ++i)
         {
-            prepare(videoId);
-            mxlbridge::VideoFlowParams vp;
-            vp.id = videoId;
-            vp.label = _cfg.videoFlowLabel.empty() ? _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-video" : _cfg.videoFlowLabel;
-            vp.description = "mxl-decklink input channel " + std::to_string(_cfg.index) + " video";
-            vp.groupHint = _cfg.groupHint + ":Video";
-            vp.sourceId = _cfg.sourceId;
-            vp.deviceId = _cfg.deviceId;
-            vp.width = mode.width;
-            vp.height = mode.height;
-            vp.rateNumerator = mode.rateNumerator;
-            vp.rateDenominator = mode.rateDenominator;
-            vp.interlaced = mode.interlaced;
-            vp.bottomFieldFirst = mode.bottomFieldFirst;
-            vp.withAlpha = _cfg.pixelFormat == config::PixelFormat::YUVA10;
-            _videoWriter = std::make_unique<mxlbridge::VideoWriter>(_domain, vp, _cfg.commitBatchHintVideo);
-
-            // §4.2 deviation note (IMPLEMENTATION_PLAN.md §3): the actual ring
-            // depth is governed by the domain history duration.
-            if (static_cast<int>(_videoWriter->actualGrainCount()) != _cfg.effectiveGrainCount())
-            {
-                log::warn("grain_count_differs",
-                    {
-                        {"channel_index", _cfg.index},
-                        {"requested", _cfg.effectiveGrainCount()},
-                        {"actual", _videoWriter->actualGrainCount()},
-                        {"details", "ring depth is set by the domain history duration (options.json)"},
-                    });
-            }
+            audioFlows.push_back({_cfg.audioFlows[i], audioIds[i], nullptr});
         }
-
-        _audioFlows.clear();
-        if (_cfg.audioEnable)
         {
-            _audioFlows.reserve(_cfg.audioFlows.size());
-            for (std::size_t i = 0; i < _cfg.audioFlows.size(); ++i)
-            {
-                auto const& afCfg = _cfg.audioFlows[i];
-                util::Uuid const id = (i < audioIds.size()) ? audioIds[i] : afCfg.flowId;
-                if (id.isNil() || !afCfg.mxlActive)
+            std::lock_guard const lock{_writerMutex};
+            _audioFlows.swap(audioFlows);
+        }
+        if (auto const err = syncWriters())
+        {
+            throw std::runtime_error(*err);
+        }
+        _writersValid.store(true);
+    }
+
+    void InputChannel::prepareFlow(util::Uuid const& id) const
+    {
+        mxlbridge::prepareOwnFlow({_globalCfg.domainPath,
+                                      _globalCfg.outputDomainId.empty() ? std::nullopt : std::optional<std::string>(_globalCfg.outputDomainId),
+                                      _globalCfg.historyDurationNs},
+            id.toString());
+    }
+
+    std::unique_ptr<mxlbridge::VideoWriter> InputChannel::openVideoWriter() const
+    {
+        prepareFlow(_videoFlowId);
+        auto const& mode = _currentMode;
+        mxlbridge::VideoFlowParams vp;
+        vp.id = _videoFlowId;
+        vp.label = _cfg.videoFlowLabel.empty() ? _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-video" : _cfg.videoFlowLabel;
+        vp.description = "mxl-decklink input channel " + std::to_string(_cfg.index) + " video";
+        vp.groupHint = _cfg.groupHint + ":Video";
+        vp.sourceId = _cfg.sourceId;
+        vp.deviceId = _cfg.deviceId;
+        vp.width = mode.width;
+        vp.height = mode.height;
+        vp.rateNumerator = mode.rateNumerator;
+        vp.rateDenominator = mode.rateDenominator;
+        vp.interlaced = mode.interlaced;
+        vp.bottomFieldFirst = mode.bottomFieldFirst;
+        vp.withAlpha = _cfg.pixelFormat == config::PixelFormat::YUVA10;
+        auto writer = std::make_unique<mxlbridge::VideoWriter>(_domain, vp, _cfg.commitBatchHintVideo);
+
+        // §4.2 deviation note (IMPLEMENTATION_PLAN.md §3): the actual ring
+        // depth is governed by the domain history duration.
+        if (static_cast<int>(writer->actualGrainCount()) != _cfg.effectiveGrainCount())
+        {
+            log::warn("grain_count_differs",
                 {
-                    continue; // nil rejected at config time; mxlActive is the IS-05 master_enable
+                    {"channel_index", _cfg.index},
+                    {"requested", _cfg.effectiveGrainCount()},
+                    {"actual", writer->actualGrainCount()},
+                    {"details", "ring depth is set by the domain history duration (options.json)"},
+                });
+        }
+        return writer;
+    }
+
+    std::unique_ptr<mxlbridge::AudioWriter> InputChannel::openAudioWriter(AudioFlowWriter const& flow) const
+    {
+        prepareFlow(flow.flowId);
+        auto const& afCfg = flow.cfg;
+        mxlbridge::AudioFlowParams ap;
+        ap.id = flow.flowId;
+        ap.label = afCfg.label.empty() ? _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-audio" + std::to_string(afCfg.index + 1) : afCfg.label;
+        ap.description = "mxl-decklink input channel " + std::to_string(_cfg.index) + " audio flow " + std::to_string(afCfg.index);
+        ap.groupHint = _cfg.groupHint + ":Audio";
+        ap.sourceId = _cfg.sourceId;
+        ap.deviceId = _cfg.deviceId;
+        ap.channelCount = static_cast<std::uint32_t>(afCfg.channelCount);
+        // One DeckLink packet, a frame's worth of samples, is one commit.
+        return std::make_unique<mxlbridge::AudioWriter>(_domain, ap,
+            std::max(_cfg.commitBatchHintAudio,
+                static_cast<int>(util::maxAudioSamplesPerFrame({_currentMode.rateNumerator, _currentMode.rateDenominator}))));
+    }
+
+    std::unique_ptr<mxlbridge::AncWriter> InputChannel::openAncWriter() const
+    {
+        prepareFlow(*_ancFlowId);
+        auto const& mode = _currentMode;
+        mxlbridge::AncFlowParams np;
+        np.id = *_ancFlowId;
+        np.label = _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-anc";
+        np.description = "mxl-decklink input channel " + std::to_string(_cfg.index) + " ancillary data";
+        np.groupHint = _cfg.groupHint + ":ANC";
+        np.sourceId = _cfg.sourceId;
+        np.deviceId = _cfg.deviceId;
+        // Interlaced: one ANC grain per field, at the field rate (shared
+        // convention, util/interlace.hpp).
+        np.rateNumerator = mode.interlaced ? 2 * mode.rateNumerator : mode.rateNumerator;
+        np.rateDenominator = mode.rateDenominator;
+        return std::make_unique<mxlbridge::AncWriter>(_domain, np);
+    }
+
+    std::optional<std::string> InputChannel::syncWriters()
+    {
+        Senders wanted;
+        {
+            std::lock_guard const lock{_sendersMutex};
+            wanted = _senders;
+            _sendersChanged = false;
+        }
+        std::optional<std::string> error;
+        bool any = false;
+        auto const follow = [&](auto& writer, bool on, auto const& open) {
+            if (on != static_cast<bool>(writer))
+            {
+                try
+                {
+                    auto other = on ? open() : nullptr;
+                    std::lock_guard const lock{_writerMutex};
+                    writer.swap(other);
+                    // `other`, the former writer, is released after the lock.
                 }
-                prepare(id);
-                mxlbridge::AudioFlowParams ap;
-                ap.id = id;
-                ap.label = afCfg.label.empty() ? _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-audio" + std::to_string(afCfg.index + 1)
-                                               : afCfg.label;
-                ap.description = "mxl-decklink input channel " + std::to_string(_cfg.index) + " audio flow " + std::to_string(afCfg.index);
-                ap.groupHint = _cfg.groupHint + ":Audio";
-                ap.sourceId = _cfg.sourceId;
-                ap.deviceId = _cfg.deviceId;
-                ap.channelCount = static_cast<std::uint32_t>(afCfg.channelCount);
-                AudioFlowWriter slot;
-                slot.cfg = afCfg;
-                slot.flowId = id;
-                // One DeckLink packet, a frame's worth of samples, is one commit.
-                slot.writer = std::make_unique<mxlbridge::AudioWriter>(_domain, ap,
-                    std::max(_cfg.commitBatchHintAudio, static_cast<int>(util::maxAudioSamplesPerFrame({mode.rateNumerator, mode.rateDenominator}))));
-                _audioFlows.push_back(std::move(slot));
+                catch (std::exception const& e)
+                {
+                    error = e.what();
+                }
+            }
+            any = any || writer;
+        };
+        follow(_videoWriter, wanted.video && !_videoFlowId.isNil(), [this] { return openVideoWriter(); });
+        for (std::size_t i = 0; i < _audioFlows.size(); ++i)
+        {
+            auto& flow = _audioFlows[i];
+            follow(flow.writer, wanted.audio[i] && !flow.flowId.isNil(), [&] { return openAudioWriter(flow); });
+        }
+        follow(_ancWriter, _cfg.ancEnable && wanted.anc && _ancFlowId && !_ancFlowId->isNil(), [this] { return openAncWriter(); });
+        _flowWriterActive->set(any ? 1 : 0);
+        return error;
+    }
+
+    void InputChannel::setSenders(config::ChannelConfig const& cfg)
+    {
+        std::lock_guard const lock{_sendersMutex};
+        _senders.video = cfg.videoMxlActive;
+        _senders.anc = cfg.ancMxlActive;
+        _senders.audio.clear();
+        for (auto const& af : cfg.audioFlows)
+        {
+            _senders.audio.push_back(af.mxlActive);
+        }
+        _sendersChanged = true;
+        _videoSenderEnabled->set(_senders.video ? 1 : 0);
+        for (std::size_t i = 0; i < _audioSenderEnabled.size(); ++i)
+        {
+            _audioSenderEnabled[i]->set(_senders.audio[i] ? 1 : 0);
+        }
+        if (_ancSenderEnabled != nullptr)
+        {
+            _ancSenderEnabled->set(_senders.anc ? 1 : 0);
+        }
+    }
+
+    void InputChannel::followSenders()
+    {
+        bool const retry = _writerRetryAt != std::chrono::steady_clock::time_point{};
+        {
+            std::lock_guard const lock{_sendersMutex};
+            if (!_sendersChanged && (!retry || std::chrono::steady_clock::now() < _writerRetryAt))
+            {
+                return;
             }
         }
-
-        if (_cfg.ancEnable && _cfg.ancMxlActive && ancId && !ancId->isNil())
+        auto const err = syncWriters();
+        if (err && !retry)
         {
-            prepare(*ancId);
-            mxlbridge::AncFlowParams np;
-            np.id = *ancId;
-            np.label = _cardIdLabel + "-ch" + std::to_string(_cfg.index) + "-anc";
-            np.description = "mxl-decklink input channel " + std::to_string(_cfg.index) + " ancillary data";
-            np.groupHint = _cfg.groupHint + ":ANC";
-            np.sourceId = _cfg.sourceId;
-            np.deviceId = _cfg.deviceId;
-            // Interlaced: one ANC grain per field, at the field rate (shared
-            // convention, util/interlace.hpp).
-            np.rateNumerator = mode.interlaced ? 2 * mode.rateNumerator : mode.rateNumerator;
-            np.rateDenominator = mode.rateDenominator;
-            _ancWriter = std::make_unique<mxlbridge::AncWriter>(_domain, np);
+            log::error("mxl_sender_open_failed", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"details", *err + "; tried again every second"}});
         }
-
-        bool const anyWriter = static_cast<bool>(_videoWriter) || !_audioFlows.empty() || static_cast<bool>(_ancWriter);
-        _writersValid.store(anyWriter);
-        _flowWriterActive->set(anyWriter ? 1 : 0);
+        _writerRetryAt = err ? std::chrono::steady_clock::now() + std::chrono::seconds(1) : std::chrono::steady_clock::time_point{};
     }
 
     void InputChannel::destroyWriters()
     {
         _writersValid.store(false);
-        std::lock_guard const lock{_writerMutex};
-        _videoWriter.reset();
-        _audioFlows.clear();
-        _ancWriter.reset();
+        std::unique_ptr<mxlbridge::VideoWriter> video;
+        std::vector<AudioFlowWriter> audio;
+        std::unique_ptr<mxlbridge::AncWriter> anc;
+        {
+            std::lock_guard const lock{_writerMutex};
+            video.swap(_videoWriter);
+            audio.swap(_audioFlows);
+            anc.swap(_ancWriter);
+        }
+        _writerRetryAt = {};
         _flowWriterActive->set(0);
     }
 
@@ -441,6 +555,7 @@ namespace mxldl::channel
 
     void InputChannel::handleFrame(dl::VideoFrameView const& video, dl::AudioPacketView const* audio)
     {
+        util::Heartbeat::Running const running{_callbackHeartbeat};
         auto const callbackStart = util::taiNowNs();
 
         // §3.6: signal loss → standby, no grain committed (ring gap).
@@ -469,14 +584,9 @@ namespace mxldl::channel
 
         if (!_writersValid.load(std::memory_order_acquire))
         {
-            return; // format change in progress (§3.8), or every MXL leg is disabled
+            return; // format change in progress (§3.8)
         }
-        // The hot path must never block behind the format-change path.
-        std::unique_lock lock{_writerMutex, std::try_to_lock};
-        if (!lock.owns_lock())
-        {
-            return;
-        }
+        std::lock_guard const lock{_writerMutex}; // held elsewhere only to exchange pointers
 
         auto const tai = frameTimestampTai(video);
         // Interlaced (util/interlace.hpp): frame k from the frame's start
@@ -558,6 +668,8 @@ namespace mxldl::channel
         }
 
         // Audio (§3.4): deinterleave + float conversion into each mapped flow.
+        // The index is counted also while every audio sender is off, so a flow
+        // that is switched on again goes on at the same position.
         if (audio != nullptr && !_audioFlows.empty())
         {
             mxlRational const audioRate{48000, 1};
@@ -685,6 +797,7 @@ namespace mxldl::channel
             {
                 return; // a stop does not wait for the grace period
             }
+            _heartbeat.beat();
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
 

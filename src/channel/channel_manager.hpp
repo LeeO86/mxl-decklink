@@ -45,9 +45,6 @@ namespace mxldl::channel
         /// returned as an error string without touching any channel.
         std::variant<ApplyResult, std::string> applyChannels(std::vector<config::ChannelConfig> const& channels);
 
-        /// Housekeeping tick for all channels (§2.5).
-        void housekeeping();
-
         /// Snapshot of the running channel configuration (for NMOS activation).
         [[nodiscard]] std::vector<config::ChannelConfig> channelConfigs() const;
 
@@ -77,6 +74,11 @@ namespace mxldl::channel
             std::string activeModeName;
         };
 
+        /// Housekeeping tick for all channels (§2.5): the channels after it,
+        /// or none while a channel is being started or stopped (a stop can
+        /// take long and must not hold up the caller).
+        std::vector<ChannelView> housekeeping();
+
         [[nodiscard]] std::vector<ChannelView> channels() const;
         /// Channels that count for /readyz (§7.1): with their MXL flows,
         /// whatever the signal or the source does.
@@ -93,6 +95,13 @@ namespace mxldl::channel
 
         void startEntry(Entry& entry);
         static void stopEntry(Entry& entry);
+        /// Switches the senders of a running input when nothing else in `ch`
+        /// is new; false = the channel must restart.
+        static bool switchSenders(Entry& entry, config::ChannelConfig const& ch);
+        [[nodiscard]] std::vector<ChannelView> views() const; // _mutex held
+        /// Two channels with one label cannot be told apart in the logs and
+        /// in NMOS: warns when that is new (_mutex held).
+        void checkLabels();
         std::optional<std::string> validateAgainstCard(config::ChannelConfig const& ch) const;
 
         config::Config _globalCfg; // stable snapshot (global part only used)
@@ -103,6 +112,7 @@ namespace mxldl::channel
         mutable std::mutex _mutex;
         std::map<int, Entry> _entries;
         bool _started = false;
+        std::string _duplicateLabels; // the last warning
         std::function<void(int, InputChannel::RuntimeFlows const&)> _runtimeFlows;
         std::function<void(std::vector<config::ChannelConfig> const&)> _channelsChanged;
     };

@@ -88,6 +88,10 @@ namespace mxldl::ops
                 out << ",\"channel_count\":" << af.channelCount;
                 out << ",\"label\":" << jstr(af.label);
                 out << ",\"unassigned\":" << (unassigned ? "true" : "false");
+                if (v.cfg.direction == config::Direction::Input)
+                {
+                    out << ",\"sender_enabled\":" << (af.mxlActive ? "true" : "false");
+                }
                 out << ",\"map\":[";
                 for (std::size_t i = 0; i < af.deckLinkChannels.size(); ++i)
                 {
@@ -296,6 +300,14 @@ namespace mxldl::ops
                 << ",\"active_video_flow_id\":" << jstr(v.activeVideoFlowId) << ",\"frames_total\":" << v.framesTotal
                 << ",\"frames_dropped\":" << v.framesDropped << ",\"frames_repeated\":" << v.framesRepeated << ",\"read_offset_grains\":" << v.readOffsetGrains << ",\"reconnects\":" << v.reconnects << ",\"grains_committed\":" << v.grainsCommitted
                 << ",\"last_frame_tai_ns\":" << v.lastFrameTaiNs;
+            if (v.cfg.direction == config::Direction::Input)
+            {
+                out << ",\"sender_enabled\":" << (v.cfg.videoMxlActive ? "true" : "false");
+                if (v.cfg.ancEnable)
+                {
+                    out << ",\"anc_sender_enabled\":" << (v.cfg.ancMxlActive ? "true" : "false");
+                }
+            }
             appendAudioJson(out, v, &flowById);
             out << "}";
         }
