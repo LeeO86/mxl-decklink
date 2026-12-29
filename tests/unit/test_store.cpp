@@ -195,6 +195,7 @@ TEST_CASE("a new video mode of an input gives its video and ANC flow new ids; th
                store.exportDocument() == before;
     };
 
+    auto const backup = store.exportDocument();
     auto const result = store.update({{"CH1_VIDEO_MODE", "HD1080p25"}});
     REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(result));
     auto const second = id("CH1_MXL_VIDEO_FLOW_ID");
@@ -219,6 +220,18 @@ TEST_CASE("a new video mode of an input gives its video and ANC flow new ids; th
         CHECK(refused({{"CH1_VIDEO_MODE", "HD720p50"}, {"CH1_MXL_VIDEO_FLOW_ID", second}}));
         CHECK(refused({{"CH1_VIDEO_MODE", "HD720p50"}, {"CH1_MXL_ANC_FLOW_ID", id("CH1_MXL_ANC_FLOW_ID")}}));
     }
+    // A backup of before the change brings back the old mode with its id.
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.importDocument(backup)));
+    CHECK(id("CH1_VIDEO_MODE") == "HD1080p50");
+    CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == videoId);
+    CHECK(id("CH1_MXL_ANC_FLOW_ID") == ancId);
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH1_VIDEO_MODE", "HD1080p25"}})));
+    CHECK(refused({{"CH1_VIDEO_MODE", "HD1080p25"}, {"CH1_MXL_VIDEO_FLOW_ID", videoId}}));
+    // The same with a request.
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(
+        store.update({{"CH1_VIDEO_MODE", "HD1080p50"}, {"CH1_MXL_VIDEO_FLOW_ID", videoId}, {"CH1_MXL_ANC_FLOW_ID", ancId}})));
+    CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == videoId);
+
     // A new one is taken.
     std::string const own = "3d1a1f0e-52a5-4f5e-9d0b-5a3b7c1e2f44";
     REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH1_VIDEO_MODE", "HD720p50"}, {"CH1_MXL_VIDEO_FLOW_ID", own}})));

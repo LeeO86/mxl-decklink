@@ -65,7 +65,9 @@ namespace mxldl::config
                     }
                     auto const key = "CH" + std::to_string(ch.index) + "_" + name;
                     auto const named = request.find(key);
-                    bool const usedBefore = (newMode && id == oldId) || util::deriveUuid(*id, old->videoModeName) == *oldId;
+                    // The present id with another mode, or the id that the present mode replaced. With
+                    // another mode the replaced id may come back: a backup of before the change.
+                    bool const usedBefore = newMode ? id == oldId : util::deriveUuid(*id, ch.videoModeName) == *oldId;
                     if (named != request.end() && named->second && usedBefore)
                     {
                         throw ConfigError(key + ": flow " + id->toString() + " had another video mode; leave the key out to get a new id, or set a new one");
