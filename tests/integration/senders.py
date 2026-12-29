@@ -257,6 +257,12 @@ def main():
     assert (flow["id"], flow["frame_height"], flow["grain_rate"]["numerator"]) == (new, 1080, 25), flow
     agree(video, True, new)
     after = flows()
+    code, answer = http("PUT", "/api/config", {"set": {"CH0_VIDEO_MODE": "HD1080p25"}}, port=WEB)
+    assert code == 200 and answer["channels_restarted"] == [], answer
+    for _ in range(2):
+        code, answer = http("PUT", "/api/config", {"set": {"CH0_VIDEO_MODE": "HD1080p25", "CH0_MXL_VIDEO_FLOW_ID": VIDEO}}, port=WEB)
+        assert code == 422 and "had another video mode" in answer["error"], (code, answer)
+    assert flows() == after
     stop()
     start({})
     until("the same flows after a restart", lambda: flows() == after)

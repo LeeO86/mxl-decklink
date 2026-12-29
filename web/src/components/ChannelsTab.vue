@@ -260,8 +260,8 @@ async function save(idx, isNew) {
     const v = (drafts[idx][key] ?? "").trim();
     if (v === "") {
       if (sourceOf(cfg, key) === "file") unset.push(key);
-    } else {
-      set[key] = v;
+    } else if (v !== valueOf(cfg, key) || !/_MXL_(VIDEO|ANC)_FLOW_ID$/.test(key)) {
+      set[key] = v; // an unchanged flow id is left out: a new video mode gives a new one
     }
   }
   // Drop AF slots that were removed: unset any leftover file keys beyond afCount.

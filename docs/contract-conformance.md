@@ -77,7 +77,7 @@ How mxl-decklink meets the contract for MXL media functions. Status: met, gap, o
 | NET-6 | not applicable | There are no internal listeners. |
 | NET-7 | gap | One HTML file without external content, no other ports. SHOULD: the API is called with absolute paths, so it does not work under a sub-path. |
 | NET-8 | not applicable | There are no uploads. |
-| HLT-1 | met | §7.1: housekeeping, channel supervisors and card callbacks, 10 s; `tests/unit/test_senders.cpp`. |
+| HLT-1 | met | §7.1: housekeeping and card callbacks, 10 s; `tests/unit/test_senders.cpp`. A channel's supervisor thread is not watched here, because a slow card is normal: after 60 s it gives a log line and the state `degraded`. |
 | HLT-2 | gap | `/readyz` is 200 when `MXL_HEALTH_MIN_HEALTHY_CHANNELS` channels are set up (default 1; an output always counts), so flows of other inputs can still be missing. |
 | HLT-3 | met | `tests/integration/smoke.sh`: 200 without an SDI signal. |
 | HLT-4 | gap | The web port is fine with 1200 connections that send nothing. The same on `NMOS_PORT` takes `/livez` away until they close: nmos-cpp has no connection limit. |

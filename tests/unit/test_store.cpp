@@ -188,8 +188,14 @@ TEST_CASE("a new video mode of an input gives its video and ANC flow new ids; th
     auto const id = [&](std::string const& key) { return *store.effectiveValue(key); };
     CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == videoId);
 
-    // The web UI sends the whole form, with the old id.
-    auto const result = store.update({{"CH1_VIDEO_MODE", "HD1080p25"}, {"CH1_MXL_VIDEO_FLOW_ID", videoId}});
+    auto const refused = [&](std::map<std::string, std::optional<std::string>> const& changes) {
+        auto const before = store.exportDocument();
+        auto const result = store.update(changes);
+        return std::holds_alternative<std::string>(result) && std::get<std::string>(result).find("had another video mode") != std::string::npos &&
+               store.exportDocument() == before;
+    };
+
+    auto const result = store.update({{"CH1_VIDEO_MODE", "HD1080p25"}});
     REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(result));
     auto const second = id("CH1_MXL_VIDEO_FLOW_ID");
     CHECK(second != videoId);
@@ -198,11 +204,25 @@ TEST_CASE("a new video mode of an input gives its video and ANC flow new ids; th
     CHECK(id("CH1_AF0_FLOW_ID") == audioId);
     CHECK(ConfigStore(envOf(baseEnv(file))).effectiveValue("CH1_MXL_VIDEO_FLOW_ID") == second);
 
-    // Nothing but the mode counts, and an id that comes with the change is taken.
-    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH1_LABEL", "x"}, {"CH1_VIDEO_MODE", "HD1080p25"}})));
-    CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == second);
-    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH1_VIDEO_MODE", "HD720p50"}, {"CH1_MXL_VIDEO_FLOW_ID", videoId}})));
-    CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == videoId);
+    // The same request, and one with the present id, change nothing.
+    for (std::map<std::string, std::optional<std::string>> const& again :
+        {std::map<std::string, std::optional<std::string>>{{"CH1_VIDEO_MODE", "HD1080p25"}}, {{"CH1_VIDEO_MODE", "HD1080p25"}, {"CH1_MXL_VIDEO_FLOW_ID", second}}})
+    {
+        auto const same = store.update(again);
+        REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(same));
+        CHECK(std::get<ConfigStore::UpdateResult>(same).changedKeys.empty());
+    }
+    // An id that already had another format is refused, each time.
+    for (int i = 0; i < 2; ++i)
+    {
+        CHECK(refused({{"CH1_VIDEO_MODE", "HD1080p25"}, {"CH1_MXL_VIDEO_FLOW_ID", videoId}}));
+        CHECK(refused({{"CH1_VIDEO_MODE", "HD720p50"}, {"CH1_MXL_VIDEO_FLOW_ID", second}}));
+        CHECK(refused({{"CH1_VIDEO_MODE", "HD720p50"}, {"CH1_MXL_ANC_FLOW_ID", id("CH1_MXL_ANC_FLOW_ID")}}));
+    }
+    // A new one is taken.
+    std::string const own = "3d1a1f0e-52a5-4f5e-9d0b-5a3b7c1e2f44";
+    REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH1_VIDEO_MODE", "HD720p50"}, {"CH1_MXL_VIDEO_FLOW_ID", own}})));
+    CHECK(id("CH1_MXL_VIDEO_FLOW_ID") == own);
 
     // An id of the environment stays (warning in the log).
     REQUIRE(std::holds_alternative<ConfigStore::UpdateResult>(store.update({{"CH0_VIDEO_MODE", "HD720p50"}})));

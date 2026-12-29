@@ -39,27 +39,41 @@ namespace mxldl::config
             return configDirectory(env) + "/mxl-decklink.json";
         }
 
+        using Changes = std::map<std::string, std::optional<std::string>>;
+
         /// The format of a flow never changes during the life of its id: an
         /// input that gets another video mode gets new ids for its video and
-        /// ANC flow, unless the change brings its own. An id that does not come
-        /// from the file cannot be replaced here. True when `file` was changed.
-        bool newFlowIds(Config const& before, Config const& after, std::map<std::string, std::string>& file, std::vector<std::string>& changedKeys)
+        /// ANC flow, unless `request` names new ones. Throws when it names an
+        /// id that already had another format. An id of the environment cannot
+        /// be replaced here. True when `file` was changed.
+        bool newFlowIds(Config const& before, Config const& after, Changes const& request, std::map<std::string, std::string>& file,
+            std::vector<std::string>& changedKeys)
         {
             bool changed = false;
             for (auto const& ch : after.channels)
             {
                 auto const old = std::ranges::find(before.channels, ch.index, &ChannelConfig::index);
-                if (old == before.channels.end() || old->direction != Direction::Input || ch.direction != Direction::Input ||
-                    old->videoModeName == ch.videoModeName)
+                if (old == before.channels.end() || old->direction != Direction::Input || ch.direction != Direction::Input)
                 {
                     continue;
                 }
+                bool const newMode = old->videoModeName != ch.videoModeName;
                 auto const replace = [&](std::string const& name, std::optional<util::Uuid> const& oldId, std::optional<util::Uuid> const& id) {
-                    if (!id || id != oldId)
+                    if (!id || !oldId)
                     {
                         return;
                     }
                     auto const key = "CH" + std::to_string(ch.index) + "_" + name;
+                    auto const named = request.find(key);
+                    bool const usedBefore = (newMode && id == oldId) || util::deriveUuid(*id, old->videoModeName) == *oldId;
+                    if (named != request.end() && named->second && usedBefore)
+                    {
+                        throw ConfigError(key + ": flow " + id->toString() + " had another video mode; leave the key out to get a new id, or set a new one");
+                    }
+                    if (!newMode || id != oldId)
+                    {
+                        return;
+                    }
                     auto const it = file.find(key);
                     if (it == file.end())
                     {
@@ -330,7 +344,7 @@ namespace mxldl::config
         {
             newConfig = loadConfig(mergedReader(candidate));
             auto const oldConfig = loadConfig(mergedReader(_fileLayer));
-            if (newFlowIds(oldConfig, newConfig, candidate, changedKeys))
+            if (newFlowIds(oldConfig, newConfig, changes, candidate, changedKeys))
             {
                 newConfig = loadConfig(mergedReader(candidate));
             }

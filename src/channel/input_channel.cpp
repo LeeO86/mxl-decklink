@@ -166,6 +166,10 @@ namespace mxldl::channel
         std::size_t attempt = 0;
         while (_running.load())
         {
+            if (_supervisorWatch.moved())
+            {
+                log::info("channel_supervisor_goes_on", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}});
+            }
             if (!_streamingUp.load())
             {
                 if (attempt > 0)
@@ -583,7 +587,7 @@ namespace mxldl::channel
             _timelineValid.store(false);
         }
         _status.signalLocked.store(true);
-        if (_status.state.load() == State::Degraded)
+        if (_status.state.load() == State::Degraded && !_supervisorWatch.found())
         {
             setState(State::Healthy);
         }
@@ -914,6 +918,21 @@ namespace mxldl::channel
 
     void InputChannel::housekeeping()
     {
+        bool const known = _supervisorWatch.found();
+        if (_supervisorWatch.hangs())
+        {
+            if (!known)
+            {
+                log::error("channel_supervisor_hangs",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"details", "a call, for example of the driver, does not return: no start, format change or switch until it does"},
+                    });
+                setState(State::Degraded);
+            }
+            return;
+        }
         if (!_streamingUp.load() || !_capture)
         {
             return;
