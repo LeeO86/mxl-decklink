@@ -316,6 +316,11 @@ namespace
 
         std::optional<std::string> scheduleAudio(void const* pcm, std::uint32_t sampleFrames, std::int64_t streamSample, std::uint32_t& taken) override
         {
+            if (_stopped)
+            {
+                taken = 0; // a card whose audio output is off again
+                return "ScheduleAudioSamples failed: 0x80000009";
+            }
             taken = std::min(sampleFrames, _played->takeAudio.load());
             auto const n = static_cast<std::size_t>(sampleFrames) * static_cast<std::size_t>(_params.audioChannelCount);
             auto const* samples = static_cast<std::int32_t const*>(pcm);
@@ -425,6 +430,7 @@ namespace
 
         void stopPlayback() override
         {
+            _stopped = true;
             _running = false;
             if (_ticker.joinable())
             {
@@ -502,6 +508,7 @@ namespace
         std::chrono::nanoseconds _period{0};
         std::uint64_t _nextId = 1;
         std::atomic<bool> _running{false};
+        std::atomic<bool> _stopped{false};
         std::thread _ticker;
     };
 
@@ -2103,6 +2110,23 @@ TEST_CASE("the frame after a jump to the source's newest picture has its sound; 
     out.stop();
     audio.reset();
     video.reset();
+}
+
+TEST_CASE("an output that stops while a frame waits for its audio does not call that a fault")
+{
+    for (int round = 0; round < 8; ++round)
+    {
+        CAPTURE(round);
+        LogCapture logs;
+        LateAudio t("HD720p50", 0, 0);
+        REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
+        std::this_thread::sleep_for(500ms);
+        t.audio->paused = true; // a completion callback waits for it
+        std::this_thread::sleep_for(20ms + round * 3ms);
+        t.out->stop();
+        CHECK(logs.of("audio_schedule_failed").empty());
+        CHECK(t.rig.counter("mxl_decklink_audio_samples_not_taken_total") == 0);
+    }
 }
 
 TEST_CASE("the supervisor gets its turn while every frame waits for its audio")

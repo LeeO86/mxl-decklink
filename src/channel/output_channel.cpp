@@ -1576,6 +1576,10 @@ namespace mxldl::channel
                                                                                       : static_cast<void const*>(_audioScratchInt16.data());
         std::uint32_t taken = 0;
         auto const err = _playback->scheduleAudio(pcm, static_cast<std::uint32_t>(blockSamples), at, taken);
+        if (_lastCompletionNs != 0 && !_playing.load())
+        {
+            return; // the output stopped while this frame waited for its source: no fault of the card
+        }
         if (taken < blockSamples)
         {
             _audioNotTaken->inc(static_cast<double>(blockSamples - taken));
