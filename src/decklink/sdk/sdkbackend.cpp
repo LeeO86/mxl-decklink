@@ -472,7 +472,8 @@ namespace mxldl::dl
                 if (params.audioEnable)
                 {
                     hr = _output->EnableAudioOutput(bmdAudioSampleRate48kHz, toBmdSampleType(params.audioSampleType),
-                        static_cast<uint32_t>(params.audioChannelCount), bmdAudioOutputStreamTimestamped);
+                        static_cast<uint32_t>(params.audioChannelCount),
+                        params.audioContinuous ? bmdAudioOutputStreamContinuous : bmdAudioOutputStreamTimestamped);
                     if (hr != S_OK)
                     {
                         _output->DisableVideoOutput();
@@ -527,7 +528,8 @@ namespace mxldl::dl
             {
                 taken = 0;
                 auto const hr =
-                    _output->ScheduleAudioSamples(const_cast<void*>(interleavedPcm), sampleFrames, streamSample, bmdAudioSampleRate48kHz, &taken);
+                    _output->ScheduleAudioSamples(const_cast<void*>(interleavedPcm), sampleFrames, _params.audioContinuous ? 0 : streamSample,
+                        _params.audioContinuous ? 0 : bmdAudioSampleRate48kHz, &taken);
                 if (hr != S_OK)
                 {
                     return hresultMessage("ScheduleAudioSamples", hr);
@@ -631,6 +633,30 @@ namespace mxldl::dl
                 }
                 bool locked = false;
                 return _status->GetFlag(bmdDeckLinkStatusReferenceSignalLocked, &locked) == S_OK && locked;
+            }
+
+            std::optional<std::uint64_t> outputClockNs() override
+            {
+                BMDTimeValue time = 0;
+                BMDTimeValue inFrame = 0;
+                BMDTimeValue perFrame = 0;
+                if (_output->GetHardwareReferenceClock(1'000'000'000LL, &time, &inFrame, &perFrame) != S_OK)
+                {
+                    return std::nullopt;
+                }
+                return static_cast<std::uint64_t>(time);
+            }
+
+            std::string referenceStatus() override
+            {
+                BMDReferenceStatus status = 0;
+                if (_output->GetReferenceStatus(&status) != S_OK)
+                {
+                    return "unknown";
+                }
+                return (status & bmdReferenceLocked) != 0             ? "locked"
+                    : (status & bmdReferenceNotSupportedByHardware) != 0 ? "no_input"
+                                                                         : "unlocked";
             }
 
             // --- IDeckLinkVideoOutputCallback -----------------------------
@@ -908,6 +934,10 @@ namespace mxldl::dl
                 // process sets none of it.
                 if (auto config = _device.queryInterface<IDeckLinkConfiguration>(IID_IDeckLinkConfiguration))
                 {
+                    if (int64_t ppm = 0; config->GetInt(bmdDeckLinkConfigClockTimingAdjustment, &ppm) == S_OK)
+                    {
+                        s.sdiOutput.clockAdjustPpm = ppm;
+                    }
                     if (config->GetFlag(bmdDeckLinkConfigSMPTELevelAOutput, &flag) == S_OK)
                     {
                         s.sdiOutput.smpteLevelA = flag;

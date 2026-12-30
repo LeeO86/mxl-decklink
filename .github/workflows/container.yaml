@@ -97,7 +97,7 @@ jobs:
           # Pushes to main → nightly-dev and git-<sha7>.
           tags: |
             type=semver,pattern={{version}}
-            type=raw,value=nightly-dev,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
+            type=raw,value=nightly-dev,enable=${{ github.ref == 'refs/heads/main' }}
             type=sha,prefix=git-,format=short,enable=${{ !startsWith(github.ref, 'refs/tags/') }}
           flavor: |
             latest=false

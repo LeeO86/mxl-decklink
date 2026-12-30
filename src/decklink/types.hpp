@@ -98,6 +98,7 @@ namespace mxldl::dl
         /// from the card): A, B or driver.
         std::optional<std::string> requestedLevel;
 
+        std::optional<std::int64_t> clockAdjustPpm; // TEST ONLY: bmdDeckLinkConfigClockTimingAdjustment
         bool operator==(SdiOutputConfig const&) const = default;
     };
 

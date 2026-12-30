@@ -155,6 +155,9 @@ namespace mxldl::channel
 
         config::VideoMode _currentMode{};
         util::HardwareClockCalibrator _hwCalibrator;
+        // TEST ONLY, housekeeping: the frames' rate over a minute.
+        std::uint64_t _rateSinceTai = 0;
+        double _rateLosses = 0;
         std::atomic<bool> _useHardwareTimestamps{false};
 
         // Index of the frames (§3.5); capture callback only.

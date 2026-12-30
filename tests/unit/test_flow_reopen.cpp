@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -132,6 +133,8 @@ namespace
         std::function<void(std::vector<std::uint8_t> const&, std::vector<std::int32_t> const&)> cable;
         std::uint64_t cutBlocks = 0; // audio scheduled after its time: the card can not play all of it
         std::uint64_t audioGaps = 0; // holes and overlaps between blocks
+        std::atomic<std::int64_t> timeScale{0}; // of the last picture
+        std::atomic<std::uint64_t> wrongTimes{0}; // pictures not at their frame
 
         std::size_t heardCount()
         {
@@ -280,8 +283,10 @@ namespace
             return std::nullopt;
         }
 
-        std::optional<std::uint64_t> scheduleFrame(std::uint8_t const* bytes, std::size_t size, std::int64_t, std::int64_t, std::int64_t) override
+        std::optional<std::uint64_t> scheduleFrame(std::uint8_t const* bytes, std::size_t size, std::int64_t time, std::int64_t duration, std::int64_t scale) override
         {
+            _played->timeScale = scale;
+            _played->wrongTimes += time == static_cast<std::int64_t>(_nextId - 1) * duration && duration * _params.mode.rateNumerator == scale * _params.mode.rateDenominator ? 0 : 1;
             if (_played->refuseFrames)
             {
                 return std::nullopt;
@@ -324,6 +329,11 @@ namespace
                 sound = samples[i] != 0;
             }
             std::lock_guard const lock{_played->mutex};
+            if (_params.audioContinuous)
+            {
+                // Joins what is in the buffer; a buffer that ran dry starts again now.
+                streamSample = std::max(_audioEnd, _running ? static_cast<std::int64_t>(streamSeconds() * 48000.0) : 0);
+            }
             if (_played->cable)
             {
                 _sound.resize(std::max(_sound.size(), static_cast<std::size_t>(streamSample) * 2 + n));
@@ -441,7 +451,9 @@ namespace
 
         std::uint32_t bufferedAudioFrames() override
         {
-            return 0;
+            std::lock_guard const lock{_played->mutex};
+            auto const left = _audioEnd - (_running ? static_cast<std::int64_t>(streamSeconds() * 48000.0) : 0);
+            return left > 0 ? static_cast<std::uint32_t>(left) : 0;
         }
 
         bool referenceLocked() override
@@ -458,6 +470,11 @@ namespace
             auto const t = static_cast<std::uint64_t>(streamSeconds() * 1e9);
             auto const period = static_cast<std::uint64_t>(static_cast<double>(_period.count()) * _played->cardSpeed);
             return _played->streamWholeFrames && period > 0 ? t / period * period : t;
+        }
+
+        std::optional<std::uint64_t> outputClockNs() override
+        {
+            return static_cast<std::uint64_t>(streamSeconds() * 1e9);
         }
 
     private:
@@ -1837,7 +1854,7 @@ namespace
         std::unique_ptr<AudioSource> audio;
         std::unique_ptr<channel::OutputChannel> out;
 
-        LateAudio(char const* modeName, std::uint64_t lagMs, std::uint64_t block, double cardSpeed = 1.0, double startPhase = -1.0)
+        LateAudio(char const* modeName, std::uint64_t lagMs, std::uint64_t block, double cardSpeed = 1.0, double startPhase = -1.0, int prerollMs = 0)
             : mode(*config::lookupVideoMode(modeName))
         {
             rig.video.width = mode.width;
@@ -1850,6 +1867,10 @@ namespace
             rig.ch.videoMode = mode;
             rig.played->cardSpeed = cardSpeed;
             rig.played->startPhase = startPhase;
+            if (prerollMs != 0)
+            {
+                rig.ch.outputPrerollGrains = static_cast<int>(std::lround(prerollMs * static_cast<double>(mode.rateNumerator) / mode.rateDenominator / 1000));
+            }
             rig.withAudio();
             if (mode.interlaced)
             {
@@ -2696,4 +2717,171 @@ TEST_CASE("flow files copied by another tool, which nobody writes, are not re-op
     auto const frames = rig.played->frameCount();
     CHECK(waitUntil([&] { return rig.played->countSince(frames, kGen2) >= 10; }, 3s));
     out.stop();
+}
+
+namespace
+{
+    /// Selects the audio test variant for the outputs started in its life.
+    struct AudioVariant
+    {
+        explicit AudioVariant(char const* v)
+        {
+            ::setenv("MXL_DECKLINK_TEST_AUDIO", v, 1);
+        }
+        ~AudioVariant()
+        {
+            ::unsetenv("MXL_DECKLINK_TEST_AUDIO");
+        }
+    };
+
+    /// Looks at the cable of a LateAudio output: for each frame how many
+    /// samples the sound comes after its picture, and samples of silence.
+    struct CableCheck
+    {
+        std::mutex mutex;
+        std::vector<std::int64_t> late;
+        std::uint64_t silent = 0;
+        std::int32_t last = 0; // sample
+        std::uint64_t lastGrain = 0;
+        int skip = 20; // frames sent before the cable was there have no sound
+
+        explicit CableCheck(LateAudio& t)
+        {
+            mxlRational const rate{t.mode.rateNumerator, t.mode.rateDenominator};
+            std::lock_guard const lock{t.rig.played->mutex};
+            t.rig.played->cable = [this, rate](std::vector<std::uint8_t> const& picture, std::vector<std::int32_t> const& sound) {
+                std::lock_guard const l{mutex};
+                if (skip > 0)
+                {
+                    --skip;
+                    return;
+                }
+                std::uint64_t grain = 0;
+                std::memcpy(&grain, picture.data() + kStampAt, sizeof grain);
+                auto const start = static_cast<std::int64_t>(util::audioSampleIndexOfFrame(rate, grain));
+                auto const round = static_cast<std::int64_t>(kStampModulo * 960);
+                // A skip lands in the middle of a source block: that is no
+                // start of one. It is up to a sample beside the frame's start.
+                bool found = grain != std::exchange(lastGrain, grain) + 1;
+                for (std::size_t i = 0; i < sound.size() / 2; ++i)
+                {
+                    silent += sound[2 * i] == 0 ? 1 : 0;
+                    auto const before = std::exchange(last, sound[2 * i]);
+                    if (!found && i + 2 < sound.size() / 2 && before != 0 && last >> 16 == (before >> 16) + 1)
+                    {
+                        // The first sample of a source block of 960 samples.
+                        found = true;
+                        auto const off = ((start + static_cast<std::int64_t>(i) - static_cast<std::int64_t>(sound[2 * i] >> 16) * 960) % round + round) % round;
+                        late.push_back(off > round / 2 ? off - round : off);
+                    }
+                }
+            };
+        }
+
+        /// Lowest and highest from entry `from`.
+        std::pair<std::int64_t, std::int64_t> range(std::size_t from = 0)
+        {
+            std::lock_guard const lock{mutex};
+            REQUIRE(late.size() > from + 10);
+            auto const [lo, hi] = std::minmax_element(late.begin() + static_cast<std::ptrdiff_t>(from), late.end());
+            return {*lo, *hi};
+        }
+    };
+}
+
+TEST_CASE("audio test variants: sound with its picture and without a hole, at each rate, also with more in the card")
+{
+    struct Case
+    {
+        char const* variant;
+        int prerollMs; // 0 = the default, 3 frames
+    };
+    for (auto const& c : {Case{"0", 0}, Case{"A", 0}, Case{"C", 0}, Case{"D", 0}, Case{"0", 200}, Case{"C", 200}})
+    {
+        // The card slower or faster than the source: skips, repeats.
+        for (auto const& [mode, speed] : std::vector<std::pair<std::string, double>>{
+                 {"HD1080p5994", 0.985}, {"HD1080p5994", 1.01}, {"HD1080p2997", 0.97}, {"HD1080p2997", 1.02}, {"HD1080p50", 0.985}, {"HD1080p25", 1.02}})
+        {
+            CAPTURE(speed);
+            CAPTURE(std::string(c.variant));
+            CAPTURE(c.prerollMs);
+            CAPTURE(mode);
+            AudioVariant const variant(c.variant);
+            LogCapture logs;
+            LateAudio t(mode.c_str(), 0, 0, speed, -1.0, c.prerollMs);
+            CableCheck cable(t);
+            REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
+            std::this_thread::sleep_for(4s);
+            auto const buffered = [&] {
+                t.out->housekeeping();
+                return t.out->status().bufferedAudioFrames.load();
+            }();
+            t.out->stop();
+
+            auto const [lo, hi] = cable.range();
+            MESSAGE(std::string(c.variant) << " " << c.prerollMs << " " << mode << " " << speed << ": sound " << lo << " to " << hi << " samples after its picture, " << buffered << " in the card, repeats "
+                              << t.out->status().framesRepeated.load() << ", skips " << logs.of("read_position_caught_up").size());
+            CHECK(lo >= -2);
+            CHECK(hi <= 2);
+            CHECK(cable.silent == 0);
+            CHECK(t.rig.played->cutBlocks <= 1); // a busy host
+            CHECK(t.rig.played->wrongTimes == 0);
+            CHECK(t.rig.played->timeScale == t.mode.rateNumerator * (c.variant[0] == 'D' ? 1 : 1000));
+            // 0 and D: up to one hole of a sample per repeat or skip.
+            bool const byStream = c.variant[0] == 'A' || c.variant[0] == 'C';
+            CHECK(t.rig.played->audioGaps <= (byStream ? 0 : t.out->status().framesRepeated.load() + logs.of("read_position_caught_up").size()));
+            // A fast card uses the reserve up while its frames wait for the source.
+            CHECK(buffered >= (c.prerollMs == 0 || speed > 1 ? 0U : 48U * 150U));
+            auto const line = logs.of("audio_test");
+            REQUIRE(line.size() == 1);
+            CHECK(line[0].find(std::string("\"variant\":\"") + c.variant + "\"") != std::string::npos);
+            CHECK(logs.of("audio_test_clock").size() == 1);
+        }
+    }
+}
+
+TEST_CASE("audio test variant C: sound that got late in a dry buffer comes back in sync, without a correction in normal play")
+{
+    for (std::string const mode : {"HD1080p5994", "HD1080p50"})
+    {
+        CAPTURE(mode);
+        AudioVariant const variant("C");
+        LogCapture logs;
+        LateAudio t(mode.c_str(), 0, 0);
+        CableCheck cable(t);
+        REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
+        auto const seconds = [&](int n) { // the housekeeping's seconds, ten times as fast
+            for (int i = 0; i < n; ++i)
+            {
+                std::this_thread::sleep_for(100ms);
+                t.out->housekeeping();
+            }
+        };
+        seconds(25);
+        CHECK(logs.of("audio_test_corrected").empty());
+        t.rig.played->delayMs = 150; // longer than the card's audio lasts
+        std::this_thread::sleep_for(500ms);
+        auto const count = [&] {
+            std::lock_guard const lock{cable.mutex};
+            return cable.late.size();
+        };
+        auto const dry = count();
+        std::this_thread::sleep_for(500ms);
+        auto const lateNow = cable.range(dry);
+        MESSAGE(mode << ": " << lateNow.first << " to " << lateNow.second << " samples late after the hold-up");
+        CHECK(lateNow.first > 960);
+        CHECK(waitUntil([&] {
+            seconds(1);
+            return !logs.of("audio_test_corrected").empty();
+        }, 6s));
+        std::this_thread::sleep_for(500ms);
+        auto const after = count();
+        seconds(25);
+        auto const [lo, hi] = cable.range(after);
+        MESSAGE(mode << ": " << lo << " to " << hi << " after the correction");
+        CHECK(std::llabs(lo) <= 200);
+        CHECK(std::llabs(hi) <= 200);
+        CHECK(logs.of("audio_test_corrected").size() == 1);
+        t.out->stop();
+    }
 }

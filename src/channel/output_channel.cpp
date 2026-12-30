@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -535,6 +536,32 @@ namespace mxldl::channel
             params.audioEnable = _cfg.audioEnable;
             params.audioChannelCount = _cfg.audioChannelCount;
             params.audioSampleType = _cfg.audioSampleType;
+            {
+                char const* const wanted = std::getenv("MXL_DECKLINK_TEST_AUDIO");
+                std::string const variant = wanted != nullptr && *wanted != '\0' ? wanted : "0";
+                bool const known = variant == "0" || variant == "A" || variant == "C" || variant == "D";
+                _audioTest = variant == "A" ? AudioTest::Cut
+                    : variant == "C"        ? AudioTest::Continuous
+                    : variant == "D"        ? AudioTest::Scale
+                                            : AudioTest::Now;
+                _timeFactor = _audioTest == AudioTest::Scale ? 1 : 1000;
+                params.audioContinuous = _audioTest == AudioTest::Continuous;
+                if (!known)
+                {
+                    log::error("audio_test_unknown", {{"channel_index", _cfg.index}, {"value", variant}, {"details", "MXL_DECKLINK_TEST_AUDIO is 0, A, C or D; runs as 0"}});
+                }
+                log::info("audio_test",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"variant", known ? variant : "0"},
+                        {"card_audio", !_cfg.audioEnable ? "off" : params.audioContinuous ? "continuous" : "time-stamped"},
+                        {"blocks_cut_by", _audioTest == AudioTest::Cut || _audioTest == AudioTest::Continuous ? "stream" : "TAI"},
+                        {"video_time_scale", _mode.rateNumerator * _timeFactor},
+                        {"preroll_grains", _cfg.outputPrerollGrains},
+                        {"video_mode", _mode.name},
+                    });
+            }
 
             dl::PlaybackCallbacks callbacks;
             callbacks.onFrameCompleted = [this](std::uint64_t id, dl::CompletionResult r) {
@@ -592,6 +619,13 @@ namespace mxldl::channel
             {
                 auto sdi = _subDevice.status().sdiOutput;
                 sdi.requestedLevel = config::sdiLevelName(_cfg.sdiLevel);
+                log::info("audio_test_clock",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"channel_label", _cfg.label},
+                        {"reference", _playback->referenceStatus()},
+                        {"clock_adjustment_ppm", sdi.clockAdjustPpm ? std::to_string(*sdi.clockAdjustPpm) : std::string("unknown")},
+                    });
                 _status.setSdiOutput(sdi);
                 log::info("sdi_output_config",
                     {
@@ -717,6 +751,10 @@ namespace mxldl::channel
                 _audioGrain = 0;
                 _audioStreamEnd = 0;
                 _audioScheduleFailed = false;
+                _audioCorrect = 0;
+                _audioTestSinceNs = 0;
+                _offWindow = {};
+                _offAtStart.reset();
             }
 
             // Grains the source does not have (older than a new mirror, or a
@@ -779,7 +817,7 @@ namespace mxldl::channel
                 _playback->endAudioPreroll();
             }
 
-            if (auto const err = _playback->startPlayback(0, _mode.rateNumerator * 1000))
+            if (auto const err = _playback->startPlayback(0, _mode.rateNumerator * _timeFactor))
             {
                 log::error("playback_start_failed", {{"channel_index", _cfg.index}, {"details", *err}});
                 tearDownStreaming();
@@ -1166,15 +1204,15 @@ namespace mxldl::channel
             return false;
         }
 
-        auto const displayTime = static_cast<std::int64_t>(_scheduledFrames) * _mode.rateDenominator * 1000;
-        auto const frameId = _playback->scheduleFrame(bytes, size, displayTime, _mode.rateDenominator * 1000, _mode.rateNumerator * 1000);
+        auto const displayTime = static_cast<std::int64_t>(_scheduledFrames) * _mode.rateDenominator * _timeFactor;
+        auto const frameId = _playback->scheduleFrame(bytes, size, displayTime, _mode.rateDenominator * _timeFactor, _mode.rateNumerator * _timeFactor);
         if (!frameId)
         {
             return false;
         }
         if (!_audioFlows.empty())
         {
-            scheduleAudio(shown, _scheduledFrames);
+            scheduleAudio(shown);
         }
         ++_scheduledFrames;
         _framesTotal->inc();
@@ -1470,10 +1508,9 @@ namespace mxldl::channel
 
     bool OutputChannel::readAudio(std::uint64_t frame, std::uint64_t waitNs)
     {
-        // The block of one frame on the TAI sample grid: 1920 samples at 25
-        // frames/s, 1602/1601 at 29.97.
-        auto const blockEnd = util::audioSampleIndexOfFrame(_videoRate, frame + 1);
-        auto const blockSamples = static_cast<std::size_t>(blockEnd - util::audioSampleIndexOfFrame(_videoRate, frame));
+        auto const block = audioBlock(frame);
+        auto const blockEnd = block.end;
+        auto const blockSamples = static_cast<std::size_t>(block.samples);
         auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
         auto const sampleCount = blockSamples * deckChannels;
         auto const until = steadyNowNs() + waitNs;
@@ -1559,31 +1596,157 @@ namespace mxldl::channel
         return !late;
     }
 
-    void OutputChannel::scheduleAudio(std::uint64_t frame, std::uint64_t streamFrame)
+    OutputChannel::AudioBlock OutputChannel::audioBlock(std::uint64_t frame) const
     {
-        auto const blockEnd = util::audioSampleIndexOfFrame(_videoRate, frame + 1);
-        auto const blockSamples = blockEnd - util::audioSampleIndexOfFrame(_videoRate, frame);
+        // On the TAI sample grid: 1920 samples at 25 frames/s, 1602/1601 at 29.97.
+        auto const start = util::audioSampleIndexOfFrame(_videoRate, frame);
+        auto const end = util::audioSampleIndexOfFrame(_videoRate, frame + 1);
+        auto const streamStart = [this](std::uint64_t streamFrame) {
+            return static_cast<std::int64_t>(streamFrame * 48000ULL * static_cast<std::uint64_t>(_mode.rateDenominator) / static_cast<std::uint64_t>(_mode.rateNumerator));
+        };
+        bool const next = frame == _audioGrain + 1;
+        if (_audioTest == AudioTest::Cut || _audioTest == AudioTest::Continuous)
+        {
+            // Starts and ends with its frame on the card. The source is read
+            // on without a hole; after a repeat or a skip from the frame's
+            // place in TAI, one sample early at 1001 rates, so that a block of
+            // the other length never ends after the source's frame.
+            auto const at = streamStart(_scheduledFrames);
+            auto const samples = static_cast<std::uint64_t>(streamStart(_scheduledFrames + 1) - at);
+            auto const from = next ? _audioPlayedEnd : start - (_mode.rateDenominator == 1 ? 0 : 1);
+            return {from + samples, samples, at};
+        }
         // The block of the next grain joins the last one without a gap (their
         // sizes change at 29.97 and 59.94). After a repeat or a skip the time
         // comes from the frame again.
-        auto at = _audioStreamEnd;
-        if (frame != _audioGrain + 1)
-        {
-            at = std::max(at, static_cast<std::int64_t>(streamFrame * 48000ULL * static_cast<std::uint64_t>(_mode.rateDenominator) /
-                                                        static_cast<std::uint64_t>(_mode.rateNumerator)));
-        }
-        void const* const pcm = _cfg.audioSampleType == config::AudioSampleType::Int32 ? static_cast<void const*>(_audioScratchInt32.data())
-                                                                                      : static_cast<void const*>(_audioScratchInt16.data());
+        return {end, end - start, next ? _audioStreamEnd : std::max(_audioStreamEnd, streamStart(_scheduledFrames))};
+    }
+
+    void OutputChannel::giveAudio(void const* pcm, std::uint64_t samples, std::int64_t at)
+    {
         std::uint32_t taken = 0;
-        auto const err = _playback->scheduleAudio(pcm, static_cast<std::uint32_t>(blockSamples), at, taken);
-        if (taken < blockSamples)
+        auto const err = _playback->scheduleAudio(pcm, static_cast<std::uint32_t>(samples), at, taken);
+        if (taken < samples)
         {
-            _audioNotTaken->inc(static_cast<double>(blockSamples - taken));
+            _audioNotTaken->inc(static_cast<double>(samples - taken));
         }
         if (err && !_audioScheduleFailed)
         {
             _audioScheduleFailed = true;
             log::warn("audio_schedule_failed", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"details", *err}});
+        }
+    }
+
+    void OutputChannel::Range::add(std::int64_t v)
+    {
+        low = count == 0 ? v : std::min(low, v);
+        high = count == 0 ? v : std::max(high, v);
+        sum += v;
+        ++count;
+    }
+
+    void OutputChannel::checkAudioTest()
+    {
+        std::lock_guard const lock{_scheduleMutex};
+        if (!_playing.load())
+        {
+            return;
+        }
+        auto const now = steadyNowNs();
+        if (_audioTestSinceNs == 0)
+        {
+            _audioTestSinceNs = now;
+            _audioTestNotTaken = _audioNotTaken->value();
+            _testAudio = _testVideo = _testAhead = _testOff = {};
+            _testStartStream = _playback->streamTimeNs();
+            _testStartOutput = _playback->outputClockNs();
+            _testStartTai = util::taiNowNs();
+        }
+        auto const buffered = static_cast<std::int64_t>(_playback->bufferedAudioFrames());
+        _testAudio.add(buffered);
+        _testVideo.add(_playback->bufferedVideoFrames());
+        if (auto const stream = _playback->streamTimeNs(); stream && _audioStreamEnd != 0)
+        {
+            // The end of our audio against the stream time, and how much more
+            // than that the card holds.
+            auto const ahead = _audioStreamEnd - static_cast<std::int64_t>(*stream * 48 / 1'000'000);
+            _testAhead.add(ahead);
+            _testOff.add(buffered - ahead);
+            _offWindow.add(buffered - ahead);
+        }
+        if (_audioTest == AudioTest::Continuous && _offWindow.count >= 10)
+        {
+            // The first seconds give what is normal for this card. More in the
+            // buffer than that: the card ran dry and all sound is late since.
+            // Less: samples got lost.
+            auto const off = _offWindow.sum / _offWindow.count;
+            auto const frame = static_cast<std::int64_t>(_maxSamplesPerFrame);
+            bool const steady = _offWindow.high - _offWindow.low < 3 * frame; // else it changed within these seconds: look again
+            _offWindow = {};
+            if (steady && !_offAtStart)
+            {
+                _offAtStart = off;
+            }
+            else if (steady && std::llabs(off - *_offAtStart) > frame)
+            {
+                _audioCorrect = off - *_offAtStart;
+                log::warn("audio_test_corrected", {{"channel_index", _cfg.index}, {"channel_label", _cfg.label}, {"late_samples", _audioCorrect}});
+            }
+        }
+        if (now - _audioTestSinceNs < 60'000'000'000ULL)
+        {
+            return;
+        }
+        // How much faster than TAI a clock ran in this minute.
+        auto const streamEnd = _playback->streamTimeNs();
+        auto const outputEnd = _playback->outputClockNs();
+        auto const tai = static_cast<double>(util::taiNowNs() - _testStartTai);
+        auto const ppm = [tai](std::optional<std::uint64_t> from, std::optional<std::uint64_t> to) {
+            return from && to ? std::to_string((static_cast<double>(*to - *from) / tai - 1) * 1e6) : std::string("unknown");
+        };
+        log::info("audio_test_minute",
+            {
+                {"reference", _playback->referenceStatus()},
+                {"stream_faster_than_tai_ppm", ppm(_testStartStream, streamEnd)},
+                {"output_clock_faster_than_tai_ppm", ppm(_testStartOutput, outputEnd)},
+                {"channel_index", _cfg.index},
+                {"channel_label", _cfg.label},
+                {"buffered_audio_min", _testAudio.low},
+                {"buffered_audio_max", _testAudio.high},
+                {"buffered_video_min", _testVideo.low},
+                {"buffered_video_max", _testVideo.high},
+                {"audio_not_taken", static_cast<std::int64_t>(_audioNotTaken->value() - _audioTestNotTaken)},
+                {"audio_end_after_stream_min", _testAhead.low},
+                {"audio_end_after_stream_max", _testAhead.high},
+                {"buffered_more_than_that_min", _testOff.low},
+                {"buffered_more_than_that_max", _testOff.high},
+                {"dropped_total", static_cast<std::int64_t>(_cardDropped.load())},
+                {"late_total", static_cast<std::int64_t>(_cardLate.load())},
+            });
+        _audioTestSinceNs = 0;
+    }
+
+    void OutputChannel::scheduleAudio(std::uint64_t frame)
+    {
+        auto const [blockEnd, blockSamples, at] = audioBlock(frame);
+        auto const* pcm = _cfg.audioSampleType == config::AudioSampleType::Int32 ? reinterpret_cast<std::uint8_t const*>(_audioScratchInt32.data())
+                                                                                 : reinterpret_cast<std::uint8_t const*>(_audioScratchInt16.data());
+        auto const frameBytes = static_cast<std::uint64_t>(_cfg.audioChannelCount) * (_cfg.audioSampleType == config::AudioSampleType::Int32 ? 4 : 2);
+        std::uint64_t leaveOut = 0;
+        if (_audioCorrect > 0)
+        {
+            leaveOut = std::min(blockSamples, static_cast<std::uint64_t>(_audioCorrect));
+            _audioCorrect -= static_cast<std::int64_t>(leaveOut);
+        }
+        else if (_audioCorrect < 0)
+        {
+            std::vector<std::uint8_t> const silence(static_cast<std::uint64_t>(-_audioCorrect) * frameBytes);
+            giveAudio(silence.data(), static_cast<std::uint64_t>(-_audioCorrect), at);
+            _audioCorrect = 0;
+        }
+        if (leaveOut < blockSamples)
+        {
+            giveAudio(pcm + leaveOut * frameBytes, blockSamples - leaveOut, at);
         }
         _audioGrain = frame;
         _audioStreamEnd = at + static_cast<std::int64_t>(blockSamples);
@@ -2510,6 +2673,7 @@ namespace mxldl::channel
         _status.bufferedVideoFrames.store(_playback->bufferedVideoFrames());
         _status.bufferedAudioFrames.store(audioBuffered);
         _status.signalLocked.store(_playback->referenceLocked());
+        checkAudioTest();
 
         // The supervisor swaps the video reader when its flow is re-created.
         std::uint64_t head = 0;

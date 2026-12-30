@@ -2,6 +2,7 @@
 #include "input_channel.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <stdexcept>
 
@@ -972,6 +973,29 @@ namespace mxldl::channel
             return;
         }
         _signalLockGauge->set(_capture->signalLocked() ? 1.0 : 0.0);
+
+        // TEST ONLY: the rate of the frames that come in, against TAI. The time
+        // stamps count, so a lost frame does not matter; a signal loss may, the
+        // sender can start again at another place.
+        if (auto const last = _status.lastFrameTaiNs.load(); _rateSinceTai == 0 || last < _rateSinceTai)
+        {
+            _rateSinceTai = last;
+            _rateLosses = _signalLostTotal->value();
+        }
+        else if (last - _rateSinceTai >= 60'000'000'000ULL)
+        {
+            auto const period = 1e9 * static_cast<double>(_currentMode.rateDenominator) / static_cast<double>(_currentMode.rateNumerator);
+            auto const elapsed = static_cast<double>(last - _rateSinceTai);
+            log::info("input_test_minute",
+                {
+                    {"channel_index", _cfg.index},
+                    {"channel_label", _cfg.label},
+                    {"frames_faster_than_tai_ppm", (std::round(elapsed / period) * period / elapsed - 1) * 1e6},
+                    {"signal_losses", static_cast<std::int64_t>(_signalLostTotal->value() - _rateLosses)},
+                });
+            _rateSinceTai = last;
+            _rateLosses = _signalLostTotal->value();
+        }
 
         // §3.5: rolling recalibration every 5 s with a 1 ms gate.
         if (_useHardwareTimestamps.load())

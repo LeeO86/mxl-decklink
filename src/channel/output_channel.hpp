@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -118,8 +119,51 @@ namespace mxldl::channel
         /// where there is none. False when a live flow has not written it
         /// within `waitNs`.
         bool readAudio(std::uint64_t frame, std::uint64_t waitNs);
-        /// Hands that block to the card at stream frame `streamFrame`.
-        void scheduleAudio(std::uint64_t frame, std::uint64_t streamFrame);
+        /// Hands that block to the card with the frame scheduled now.
+        void scheduleAudio(std::uint64_t frame);
+
+        // TEST ONLY (1080p59.94 fault): MXL_DECKLINK_TEST_AUDIO selects how the
+        // audio goes to the card.
+        enum class AudioTest
+        {
+            Now, // "0": as the release, blocks cut by TAI, time-stamped
+            Cut, // "A": blocks cut by the stream, floor(S * 800.8), time-stamped
+            Continuous, // "C": as A, without times; checked against the card's buffer
+            Scale, // "D": as "0", picture and start in the mode's own time scale (60000, not 60000000)
+        };
+        struct AudioBlock
+        {
+            std::uint64_t end; // TAI sample index after the block
+            std::uint64_t samples;
+            std::int64_t at; // stream sample
+        };
+        /// The block of frame `frame` when it is the next one on the card.
+        [[nodiscard]] AudioBlock audioBlock(std::uint64_t frame) const;
+        /// Schedules PCM and counts what the card did not take.
+        void giveAudio(void const* pcm, std::uint64_t samples, std::int64_t at);
+        /// Each second: the card's buffers against the stream time, a log line
+        /// each minute, and what "C" has to correct.
+        void checkAudioTest();
+        struct Range
+        {
+            std::int64_t low = 0;
+            std::int64_t high = 0;
+            std::int64_t sum = 0;
+            std::int64_t count = 0;
+            void add(std::int64_t v);
+        };
+        AudioTest _audioTest = AudioTest::Now;
+        std::int64_t _timeFactor = 1000; // picture times are in 1/(rate numerator * this)
+        // Under _scheduleMutex; set back at bring-up.
+        std::int64_t _audioCorrect = 0; // samples to leave out (> 0) or silence to add (< 0)
+        std::uint64_t _audioTestSinceNs = 0;
+        double _audioTestNotTaken = 0;
+        Range _testAudio, _testVideo, _testAhead, _testOff;
+        // The card's clocks when the minute began, against TAI (ns).
+        std::uint64_t _testStartTai = 0;
+        std::optional<std::uint64_t> _testStartStream, _testStartOutput;
+        Range _offWindow; // "C": the last seconds
+        std::optional<std::int64_t> _offAtStart; // "C": the first window
         /// Notes the newest sample of a flow, how much it writes at a time
         /// and how far it is behind the picture.
         void noteAudio(AudioFlowReader& flow, std::uint64_t nowNs) const;

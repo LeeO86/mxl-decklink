@@ -60,6 +60,7 @@ namespace mxldl::dl
             bool audioEnable = true;
             int audioChannelCount = 16;
             config::AudioSampleType audioSampleType = config::AudioSampleType::Int32;
+            bool audioContinuous = false; // TEST ONLY: one stream without times; scheduleAudio's streamSample is not used
         };
 
         virtual std::optional<std::string> enable(Params const& params, PlaybackCallbacks callbacks) = 0;
@@ -93,6 +94,16 @@ namespace mxldl::dl
         }
         /// Reference lock status (genlock / PTP on IP cards, §3.6).
         virtual bool referenceLocked() = 0;
+        /// TEST ONLY: the clock the card sends frames with, in ns from any
+        /// start, and its genlock status.
+        virtual std::optional<std::uint64_t> outputClockNs()
+        {
+            return std::nullopt;
+        }
+        virtual std::string referenceStatus()
+        {
+            return "unknown";
+        }
     };
 
     /// One sub-device of the owned card.
