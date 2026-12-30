@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -1940,6 +1941,15 @@ TEST_CASE("audio later than its picture always has sound: in sync as far as the 
         LateAudio t(c.mode.c_str(), c.lagMs, c.block);
         REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
         std::this_thread::sleep_for(2500ms);
+        if (auto was = t.behind(); was != 0)
+        {
+            // Sound in large blocks goes late in two steps, 0.5 s apart.
+            REQUIRE(waitUntil([&] {
+                std::this_thread::sleep_for(1s);
+                auto const before = std::exchange(was, t.behind());
+                return before == was;
+            }, 8s));
+        }
         auto const blocks = t.rig.played->blocks();
         auto const silent = t.rig.played->silentBlocks();
         auto const pairs = t.rig.played->pairCount();
