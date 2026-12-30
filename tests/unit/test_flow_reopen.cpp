@@ -800,7 +800,7 @@ namespace
                     {
                         for (std::uint64_t i = 0; i < count; ++i)
                         {
-                            auto const stamp = static_cast<std::int32_t>(((_last + i) / 960 % kStampModulo) << 16);
+                            auto const stamp = static_cast<std::int32_t>(((_last + i) / 960 % kStampModulo) << 16 | 0x100); // never 0: that is silence
                             _pcm[2 * i] = stamp;
                             _pcm[2 * i + 1] = stamp;
                         }
