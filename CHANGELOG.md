@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased (after the next release)
+
+Changes to know before the update:
+
+- **`CHx_PIXEL_FORMAT=10BitYUVA` is refused on an input.** The input announced its flow as `video/v210a` (fill and key), but the key was never written. A set-up that has it, in the environment or in the saved configuration file, started before. Now **the whole process ends with exit code 78, with all channels of the card, and the web UI is not there to repair it**; the reason is in the log. Before the update, set `10BitYUV` and a new `CHx_MXL_VIDEO_FLOW_ID`, and connect the receivers again. After it, `CHx_PIXEL_FORMAT=10BitYUV` in the environment wins over the saved file. In the web UI the change is refused (422). Outputs still take the value.
+- **`MXL_DECKLINK_CARD_PROFILE` now reaches every pair of a Duo 2 or Quad 2.** Before, only the first pair was changed, and the process could then end with exit code 2, as if someone else had changed the profile. A pair in another profile is changed at the start after the update, also when another application uses it. Each change is waited for, up to 5 s for each pair, before `/livez` answers: a start probe must allow that. Not tested on such a card yet. Thanks to Yannis Güdel.
+- When the host's clock is set back by up to a second, an input drops pictures until the time is there again; before, it wrote grains with an older index again. After a larger step the index starts lower at once, as before. A single timestamp that is several frames late also costs up to as many pictures, not one.
+
+Other changes:
+
+- **The sound of an SDI output goes back into sync with its picture also at 23.98 to 30 frames/s and 1080i.** After sound that came too late for a while, it could stay 67 to 80 ms late until a restart, although the source was in time again. That depended on the moment the output had started: with the default history of 200 ms it was 14 of 24 starts at 1080p29.97 and 3 of 40 at 1080p25 (measured with the mock card). Now it is back after 2 to 4 s. At these rates a source whose sound comes about 15 ms or more after its picture for good can still stay late, or switch every 2 s; a longer `MXL_HISTORY_DURATION_MS` at the source helps.
+- The sound of an SDI output is no longer one frame late for some seconds after its source had stopped for a moment. That was rare: the output read while the source was still writing what it had held back.
+- **An SDI input follows the card's clock more closely.** The card stamps the frames with a clock of its own that runs a little faster or slower than the host's (17 ppm on the card we measured, 54 ppm reported for another). It was corrected in steps, once a minute or every second minute. With a clock more than about 33 ppm off, or uneven timestamps, such a step could drop a picture and leave a grain empty for nothing, again and again. It is now corrected every 5 s, in steps too small for that. After a new setting of the host's clock the inputs are right after 5 to 10 s, not up to two minutes. New metric `mxl_decklink_hw_clock_drift_ppm`; the log lines `hw_clock_recalibration_rejected` and `hw_clock_recalibration_stepped` have the channel (`channel_index`).
+
 ## Unreleased
 
 Changes to know before the update:
@@ -20,15 +34,11 @@ Changes to know before the update:
 - **`/livez` answers 503 when a thread that must run did not move for 10 s**, with its name in the reply and in the log (`media_thread_stalled`): the housekeeping, or a card callback that does not return. Never for a missing signal, source, registry or controller, and not while a channel starts, stops or changes its format, however long the card takes. Before, only the housekeeping counted (5 s). It is answered also while `/readyz` or a change in the web UI waits for a card that starts or stops slowly.
 - **Another video mode of an input, set in the web UI, gives its video and ANC flow new ids.** They kept their ids before, with another format in them. Connect the receivers again. The new ids are saved; audio flows keep theirs. Ids set by the environment stay (log `flow_id_kept_for_new_format`): set new ones there. A request that names the old id together with another mode is refused (422) with the reason: leave the key out, or set a new id. An update alone changes no id.
 - **The second audio flow of a channel is called `<label> Audio 2`** in NMOS (source, flow, sender, receiver) and in the group hint, also in the flow file; the third `Audio 3`. All were called `<label> Audio`. The resource ids stay. A planned connection that names the second one by its label must be changed.
-- **`MXL_DECKLINK_CARD_PROFILE` now reaches every pair of a Duo 2 or Quad 2.** Before, only the first pair was changed, and the process could then end with exit code 2, as if someone else had changed the profile. A pair in another profile is changed at the start after the update, also when another application uses it. Not tested on such a card yet. Thanks to Yannis Güdel.
-- **`CHx_PIXEL_FORMAT=10BitYUVA` is refused on an input.** The input announced its flow as `video/v210a` (fill and key), but the key was never written. A set-up that has it, in the environment or in the saved configuration file, started before and now ends with exit code 78 and the reason in the log; the web UI refuses the change (422). Before the update, set `10BitYUV` and a new `CHx_MXL_VIDEO_FLOW_ID`, and connect the receivers again. Outputs still take the value.
 - **Without `/dev/blackmagic` the container ends with exit code 75** (temporary, a retry can help), not 78.
 - **The image tags `X.Y` and `X` are no longer published**, only `X.Y.Z`. The old ones stay where they are; name the full version.
 
 Other changes:
 
-- **An SDI input follows the card's clock more closely.** The card stamps the frames with a clock of its own that runs a little faster or slower than the host's (17 ppm on the card we measured, 54 ppm reported for another). It was corrected in steps, once a minute or every second minute. With a clock more than about 33 ppm off, or uneven timestamps, such a step could drop a picture and leave a grain empty for nothing, again and again. It is now corrected every 5 s, in steps too small for that. After a new setting of the host's clock the inputs are right after 5 to 10 s, not up to two minutes. New metric `mxl_decklink_hw_clock_drift_ppm`; the log lines `hw_clock_recalibration_rejected` and `hw_clock_recalibration_stepped` have the channel (`channel_index`).
-- When the host's clock is set back by up to a second, an input drops pictures until the time is there again. Before, it wrote grains with an older index again.
 - Yes/no settings are read in any case (`True`, `ON`). Before, these ended the start with exit code 78.
 - `null` for `mxl_domain_id` or `mxl_flow_id` of a sender, and for `mxl_domain_id` of a receiver, is accepted like `auto`; `/active` shows the value in use.
 - A switch that a controller scheduled for later is no longer lost when the channel is changed in the web UI before.
