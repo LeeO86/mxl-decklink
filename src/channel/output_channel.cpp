@@ -1092,7 +1092,8 @@ namespace mxldl::channel
                     // audio plays late from now on, instead of not at all.
                     for (std::size_t slot = 0; slot < _audioFlows.size(); ++slot)
                     {
-                        if (_audioFlows[slot].late && audioWriting(_audioFlows[slot], steadyNowNs()))
+                        auto const nowNs = steadyNowNs();
+                        if (_audioFlows[slot].late && audioWriting(_audioFlows[slot], nowNs) && !audioCatchingUp(_audioFlows[slot], nowNs))
                         {
                             setAudioBehind(slot, reachableBehind(_audioFlows[slot], util::audioSampleIndexOfFrame(_videoRate, shown + 1)));
                         }
@@ -1336,7 +1337,7 @@ namespace mxldl::channel
             flow.writeStep = std::max(head - flow.lastHead, flow.writeStep - flow.writeStep / 8);
         }
         noteHead(head, nowNs, flow.lastHead, flow.headChangeNs);
-        if (_videoReader && !_videoStalled && !_videoFlowInvalid && audioWriting(flow, nowNs))
+        if (_videoReader && !_videoStalled && !_videoFlowInvalid && audioWriting(flow, nowNs) && !audioCatchingUp(flow, nowNs))
         {
             auto const picture = util::audioSampleIndexOfFrame(_videoRate, _videoReader->headIndex());
             flow.lagPeak = std::max(flow.lagPeak, picture > head ? picture - head : 0);
@@ -1347,6 +1348,11 @@ namespace mxldl::channel
     {
         auto const pauseNs = std::max(_periodNs, std::uint64_t{flow.writeStep * 1'000'000ULL / 48ULL});
         return flow.writeStep != 0 && nowNs - flow.headChangeNs < pauseNs + pauseNs / 2;
+    }
+
+    bool OutputChannel::audioCatchingUp(AudioFlowReader const& flow, std::uint64_t nowNs) const
+    {
+        return nowNs - flow.resumeNs < _periodNs;
     }
 
     bool OutputChannel::audioStopped(AudioFlowReader const& flow, std::uint64_t nowNs) const
@@ -1410,9 +1416,13 @@ namespace mxldl::channel
         }
         // In sync the picture waits for audio up to _audioMaxLag frames
         // late. Back only when it is half a frame better than that, or a
-        // source at the limit would switch to and fro.
+        // source at the limit would switch to and fro. At a limit of one
+        // frame that would be half a frame, but a source in time is up to
+        // half a frame behind its picture itself (MXL's current grain starts
+        // half a frame early), and one block it writes: 7/8 of a frame lets
+        // 10 ms blocks at 30 frames/s come back.
         auto const frame = static_cast<std::uint64_t>(_maxSamplesPerFrame);
-        auto const inTime = _audioMaxLag * frame > frame ? _audioMaxLag * frame - frame / 2 : frame / 2;
+        auto const inTime = _audioMaxLag * frame > frame ? _audioMaxLag * frame - frame / 2 : frame - frame / 8;
         if (af.behind != 0 && audioWriting(af, nowNs) && !_videoStalled)
         {
             if (af.lagPeak <= inTime)
@@ -2099,6 +2109,7 @@ namespace mxldl::channel
                 _sourceTrouble.store(true);
                 af.stallHead = head;
                 af.windowStartNs = 0; // what was measured around the stop does not count
+                af.resumeNs = stalled ? 0 : steadyNowNs();
             }
         }
         if (_audioFlows[slot].behind == 0) // one that plays late is not in the group

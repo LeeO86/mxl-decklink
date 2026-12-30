@@ -121,6 +121,7 @@ namespace
         std::uint32_t audioSampleFrames = 0; // of the last audio block
         std::vector<std::uint32_t> audioBlockSizes; // sample frames of every audio block
         double cardSpeed = 1.0; // the card's clock against the host's
+        double startPhase = -1.0; // >= 0: the card starts this far into a frame of the TAI grid (0 to 1)
         /// At 50 frames/s, with stamped sources: the stream sample at which
         /// the card shows each frame (by grain) and plays each audio block.
         std::vector<std::pair<std::int64_t, std::int64_t>> shownAt;
@@ -360,6 +361,17 @@ namespace
         std::optional<std::string> startPlayback(std::int64_t, std::int64_t) override
         {
             auto const period = std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 * _params.mode.rateDenominator / _params.mode.rateNumerator / _played->cardSpeed));
+            if (_played->startPhase >= 0)
+            {
+                mxlRational const rate{_params.mode.rateNumerator, _params.mode.rateDenominator};
+                auto const now = ::mxlGetTime();
+                auto at = ::mxlIndexToTimestamp(&rate, ::mxlTimestampToIndex(&rate, now)) + static_cast<std::uint64_t>(_played->startPhase * static_cast<double>(period.count()));
+                while (at < now)
+                {
+                    at += static_cast<std::uint64_t>(period.count());
+                }
+                std::this_thread::sleep_for(std::chrono::nanoseconds(at - now));
+            }
             {
                 std::lock_guard const lock{_played->mutex};
                 _period = period;
@@ -796,11 +808,13 @@ namespace
                     int const map[] = {0, 1};
                     (void)_writer.writeSamples(_last + count, _pcm.data(), static_cast<std::size_t>(count), 2, map, config::AudioSampleType::Int32);
                     _last += count;
+                    std::this_thread::sleep_for(std::chrono::microseconds(blockGapUs));
                 }
             })
         {}
 
         std::atomic<bool> paused{false};
+        std::atomic<int> blockGapUs{0}; // pause after each block, also when it writes several to catch up
 
     private:
         std::uint64_t _block;
@@ -1823,7 +1837,7 @@ namespace
         std::unique_ptr<AudioSource> audio;
         std::unique_ptr<channel::OutputChannel> out;
 
-        LateAudio(char const* modeName, std::uint64_t lagMs, std::uint64_t block, double cardSpeed = 1.0)
+        LateAudio(char const* modeName, std::uint64_t lagMs, std::uint64_t block, double cardSpeed = 1.0, double startPhase = -1.0)
             : mode(*config::lookupVideoMode(modeName))
         {
             rig.video.width = mode.width;
@@ -1835,6 +1849,7 @@ namespace
             rig.ch.videoModeName = mode.name;
             rig.ch.videoMode = mode;
             rig.played->cardSpeed = cardSpeed;
+            rig.played->startPhase = startPhase;
             rig.withAudio();
             if (mode.interlaced)
             {
@@ -1994,15 +2009,20 @@ TEST_CASE("audio at the limit does not switch between in sync and late while the
 
 TEST_CASE("audio that was too late is in sync again once it comes in time")
 {
-    for (std::string const mode : {"HD720p50", "HD1080p25"})
+    // The card starts just after the source's next picture (at 0.5): then it
+    // always sees the audio as far behind the picture as it gets, half a
+    // frame. The source's audio is in time, or 5 ms late.
+    for (auto const& [mode, late] : std::vector<std::pair<std::string, std::uint64_t>>{
+             {"HD720p50", 0}, {"HD1080p25", 0}, {"HD1080p25", 240}, {"HD1080p2997", 240}, {"HD1080p2398", 240}, {"HD1080i50", 240}})
     {
         CAPTURE(mode);
+        CAPTURE(late);
         LogCapture logs;
-        LateAudio t(mode.c_str(), 180, 0);
+        LateAudio t(mode.c_str(), 180, 0, 1.0, 0.54);
         REQUIRE(waitUntil([&] { return logs.of("audio_too_late").size() == 1; }, 8s)); // once the distance is settled
         CHECK(t.behind() > 0);
-        t.audio->lag = 0;
-        CHECK(waitUntil([&] { return t.behind() == 0; }, 5s));
+        t.audio->lag = late;
+        CHECK(waitUntil([&] { return t.behind() == 0; }, 10s)); // a held-up host needs a window more
         std::this_thread::sleep_for(500ms);
         auto const pairs = t.rig.played->pairCount();
         auto const missing = t.missing();
@@ -2021,7 +2041,10 @@ TEST_CASE("audio that only stops is not called too late, and is in sync when it 
         CAPTURE(mode);
         LogCapture logs;
         // 1 % off: it stops at every phase between card and source.
+        // Back again it writes the 100 ms it held back block by block, for
+        // about 10 ms: a read in between finds only a part.
         LateAudio t(mode.c_str(), 0, 0, 1.01);
+        t.audio->blockGapUs = 1000;
         REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
         for (int i = 0; i < 12; ++i)
         {

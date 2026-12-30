@@ -64,6 +64,7 @@ namespace mxldl::channel
             /// channels play silence until samples come again.
             bool stalled = false;
             std::uint64_t stallHead = 0; // head index when the stall began
+            std::uint64_t resumeNs = 0; // steady ns when the last stall ended
             std::uint64_t lastHead = 0; // head index last seen
             std::uint64_t headChangeNs = 0; // steady ns when lastHead last changed
             std::uint64_t writeStep = 0; // samples the source writes at a time (as seen); 0 = not seen yet
@@ -124,6 +125,9 @@ namespace mxldl::channel
         void noteAudio(AudioFlowReader& flow, std::uint64_t nowNs) const;
         /// The flow wrote lately, for how it writes: its lag counts.
         [[nodiscard]] bool audioWriting(AudioFlowReader const& flow, std::uint64_t nowNs) const;
+        /// The first frame after a stall: the source may still be writing, block
+        /// by block, what it held back. That does not make it late.
+        [[nodiscard]] bool audioCatchingUp(AudioFlowReader const& flow, std::uint64_t nowNs) const;
         /// No new sample for longer than the source's own pauses.
         [[nodiscard]] bool audioStopped(AudioFlowReader const& flow, std::uint64_t nowNs) const;
         /// Takes a reader into the sync group or out of it.
