@@ -1047,9 +1047,9 @@ namespace mxldl::dl
                     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                     bool started = false;
                     bool active = false;
-                    while (profileObj->IsActive(&active) != S_OK || !active)
+                    while (!profileObj || profileObj->IsActive(&active) != S_OK || !active)
                     {
-                        if (!started)
+                        if (!started && profileObj)
                         {
                             hr = profileObj->SetActive();
                             started = hr == S_OK;
@@ -1064,6 +1064,9 @@ namespace mxldl::dl
                                    hresultMessage("IDeckLinkProfile::SetActive", hr);
                         }
                         std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        // Fetched again: the manual does not say that an
+                        // object from before the change follows it.
+                        (void)mgr->GetProfile(profileId, profileObj.receive());
                     }
                     if (started)
                     {
