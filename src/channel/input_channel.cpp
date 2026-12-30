@@ -71,6 +71,8 @@ namespace mxldl::channel
         _stateGauge = &metrics.gauge("mxl_decklink_channel_state", "Channel state (0=init 1=healthy 2=degraded 3=failed)", labels);
         _realtimeActive = &metrics.gauge("mxl_decklink_realtime_active", "The channel's supervisor thread runs with real-time scheduling (0/1)", labels);
         _signalLockGauge = &metrics.gauge("mxl_decklink_signal_lock", "Input signal lock (0/1)", labels);
+        _hwClockDrift = &metrics.gauge("mxl_decklink_hw_clock_drift_ppm",
+            "How much faster CLOCK_TAI runs than the card's reference clock, over the last minute (0 = not measured yet, or host timestamps)", labels);
         _headIndexGauge = &metrics.gauge("mxl_decklink_ringbuffer_head_index", "Last committed grain index", labels);
         _flowWriterActive = &metrics.gauge("mxl_decklink_flow_writer_active", "Flow writer active (0/1)", labels);
         _commitLatency = &metrics.histogram("mxl_decklink_grain_commit_latency_seconds", "Grain open→commit latency", ops::Registry::latencyBuckets(),
@@ -304,7 +306,7 @@ namespace mxldl::channel
             {
                 if (auto const hwNow = _capture->hardwareClockNowNs())
                 {
-                    _hwCalibrator.calibrate(*hwNow, util::taiNowNs());
+                    _hwCalibrator.calibrate(*hwNow, util::taiNowNs(), _cfg.index);
                 }
                 else
                 {
@@ -971,7 +973,7 @@ namespace mxldl::channel
         }
         _signalLockGauge->set(_capture->signalLocked() ? 1.0 : 0.0);
 
-        // §3.5: rolling recalibration every 60 s with a 1 ms gate.
+        // §3.5: rolling recalibration every 5 s with a 1 ms gate.
         if (_useHardwareTimestamps.load())
         {
             auto const now = util::taiNowNs();
@@ -979,7 +981,8 @@ namespace mxldl::channel
             {
                 if (auto const hwNow = _capture->hardwareClockNowNs())
                 {
-                    _hwCalibrator.calibrate(*hwNow, util::taiNowNs());
+                    _hwCalibrator.calibrate(*hwNow, util::taiNowNs(), _cfg.index);
+                    _hwClockDrift->set(_hwCalibrator.driftPpm());
                 }
             }
         }

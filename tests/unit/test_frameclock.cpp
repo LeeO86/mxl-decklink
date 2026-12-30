@@ -400,6 +400,40 @@ TEST_CASE("frame clock: one late timestamp, also the first one, leaves the index
     }
 }
 
+TEST_CASE("frame clock: the host's clock is set back: the index waits, it never goes back")
+{
+    mxlRational const rate{50, 1};
+    for (std::int64_t const back : {1'000'000LL, 30'000'000LL, 105'000'000LL, 900'000'000LL})
+    {
+        for (int phase = 0; phase < 20; ++phase)
+        {
+            CAPTURE(back);
+            CAPTURE(phase);
+            util::FrameClock clock;
+            std::uint64_t last = 0;
+            int dropped = 0;
+            for (std::uint64_t n = 0; n < 400; ++n)
+            {
+                auto time = ::mxlIndexToTimestamp(&rate, 90'000'000'000ULL + n) + static_cast<std::uint64_t>(phase) * 1'000'000ULL;
+                time -= n >= 100 ? static_cast<std::uint64_t>(back) : 0;
+                auto const step = clock.next(rate, time);
+                CHECK(step.index >= last);
+                CHECK(step.slip >= -1);
+                dropped += step.slip == -1 ? 1 : 0;
+                last = step.index;
+            }
+            CHECK(dropped <= back / 20'000'000 + 1);
+            // Right again: it is where a new count would be, or one beside it.
+            util::FrameClock fresh;
+            auto const time = ::mxlIndexToTimestamp(&rate, 90'000'000'400ULL) + static_cast<std::uint64_t>(phase) * 1'000'000ULL - static_cast<std::uint64_t>(back);
+            auto const index = clock.next(rate, time).index;
+            auto const right = fresh.next(rate, time).index;
+            CHECK(index + 1 >= right);
+            CHECK(index <= right + 1);
+        }
+    }
+}
+
 TEST_CASE("one late timestamp costs a picture, but no audio")
 {
     auto const r = run("HD720p50", 0, 5'000'000, 40'000, 10, {.late = {100, 300}});
@@ -501,8 +535,8 @@ TEST_CASE("frame clock: hours of drift with jitter slip once per frame, a clock 
     auto const at = [&](std::uint64_t index) { return clock.next(rate, ::mxlIndexToTimestamp(&rate, index + 1)); }; // when it arrived
     CHECK(at(1000).slip == 0);
     CHECK(at(1001).slip == 0);
-    CHECK(at(1052).slip == 50);
-    CHECK(at(1003).index == 1003);
+    CHECK(at(1102).slip == 100);
+    CHECK(at(1003).index == 1003); // set back by more than a second
     CHECK(at(1004).slip == 0);
 }
 

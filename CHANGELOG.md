@@ -25,6 +25,8 @@ Changes to know before the update:
 
 Other changes:
 
+- **An SDI input follows the card's clock more closely.** The card stamps the frames with a clock of its own that runs a little faster or slower than the host's (17 ppm on the card we measured, 54 ppm reported for another). It was corrected in steps, once a minute or every second minute. With a clock more than about 33 ppm off, or uneven timestamps, such a step could drop a picture and leave a grain empty for nothing, again and again. It is now corrected every 5 s, in steps too small for that. After a new setting of the host's clock the inputs are right after 5 to 10 s, not up to two minutes. New metric `mxl_decklink_hw_clock_drift_ppm`; the log lines `hw_clock_recalibration_rejected` and `hw_clock_recalibration_stepped` have the channel (`channel_index`).
+- When the host's clock is set back by up to a second, an input drops pictures until the time is there again. Before, it wrote grains with an older index again.
 - Yes/no settings are read in any case (`True`, `ON`). Before, these ended the start with exit code 78.
 - `null` for `mxl_domain_id` or `mxl_flow_id` of a sender, and for `mxl_domain_id` of a receiver, is accepted like `auto`; `/active` shows the value in use.
 - A switch that a controller scheduled for later is no longer lost when the channel is changed in the web UI before.

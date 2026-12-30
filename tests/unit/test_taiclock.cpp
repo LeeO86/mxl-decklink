@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cstdlib>
+#include <string>
+
+#include "util/logging.hpp"
 #include "util/taiclock.hpp"
 
+using namespace mxldl;
 using namespace mxldl::util;
 
 TEST_CASE("hardware clock calibration translates timestamps (§3.5)")
@@ -76,4 +82,70 @@ TEST_CASE("taiNowNs advances monotonically")
     auto const b = taiNowNs();
     CHECK(b >= a);
     CHECK(a > 1'500'000'000ULL * 1'000'000'000ULL); // after ~2017 in TAI
+}
+
+TEST_CASE("a card clock that runs off by 16.7 or 54 ppm: no step above 0.3 ms, nothing rejected, the rate is measured")
+{
+    std::string lines;
+    log::setSink([&](std::string const& line) { lines += line + "\n"; });
+    for (double const ppm : {16.7, -16.7, 54.0, -54.0})
+    {
+        CAPTURE(ppm);
+        HardwareClockCalibrator cal;
+        std::uint64_t const start = 1'000'000'000'000ULL;
+        std::int64_t worst = 0;
+        // An hour; the housekeeping looks every second.
+        for (std::uint64_t t = 0; t < 3'600'000'000'000ULL; t += 1'000'000'000ULL)
+        {
+            std::uint64_t const tai = start + t;
+            auto const hw = 5'000ULL + t - static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<double>(t) * ppm / 1e6));
+            if (cal.isCalibrated())
+            {
+                worst = std::max(worst, std::abs(static_cast<std::int64_t>(cal.toTai(hw) - tai)));
+            }
+            if (cal.needsRecalibration(tai))
+            {
+                cal.calibrate(hw, tai);
+            }
+        }
+        CHECK(worst <= 300'000);
+        CHECK(cal.driftPpm() == doctest::Approx(ppm).epsilon(0.01));
+    }
+    log::setSink({});
+    CHECK(lines.empty());
+}
+
+TEST_CASE("the host's clock is set by 100 ms: followed at the second reading, 5 s later")
+{
+    for (std::int64_t const step : {100'000'000LL, -100'000'000LL})
+    {
+        HardwareClockCalibrator cal;
+        std::uint64_t const start = 1'000'000'000'000ULL;
+        cal.calibrate(start, start);
+        std::uint64_t const hw = start + 5'000'000'000ULL;
+        auto const tai = hw + static_cast<std::uint64_t>(step);
+        CHECK(cal.needsRecalibration(tai + 200'000'000ULL));
+        CHECK_FALSE(cal.calibrate(hw, tai).has_value());
+        CHECK_FALSE(cal.needsRecalibration(tai + 4'900'000'000ULL));
+        CHECK(cal.needsRecalibration(tai + 5'000'000'000ULL));
+        CHECK(cal.calibrate(hw + 5'000'000'000ULL, tai + 5'000'000'000ULL).has_value());
+        CHECK(cal.toTai(hw + 5'000'000'000ULL) == tai + 5'000'000'000ULL);
+    }
+}
+
+TEST_CASE("the recalibration log lines name the channel")
+{
+    std::string lines;
+    log::setSink([&](std::string const& line) { lines += line + "\n"; });
+    HardwareClockCalibrator cal;
+    std::uint64_t const tai = 1'000'000'000'000ULL;
+    cal.calibrate(tai, tai, 3);
+    cal.calibrate(tai, tai + 5'000'000, 3);
+    CHECK(lines.find("hw_clock_recalibration_rejected") != std::string::npos);
+    CHECK(lines.find("\"channel_index\":3") != std::string::npos);
+    lines.clear();
+    cal.calibrate(tai, tai + 10'000'000, 3);
+    log::setSink({});
+    CHECK(lines.find("hw_clock_recalibration_stepped") != std::string::npos);
+    CHECK(lines.find("\"channel_index\":3") != std::string::npos);
 }
