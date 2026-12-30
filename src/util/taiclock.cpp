@@ -63,6 +63,9 @@ namespace mxldl::util
                         {"delta_ns", delta},
                         {"max_step_ns", _maxStepNs},
                     });
+                // The step is no drift: measure anew from here.
+                _driftOffsetNs = newOffset;
+                _driftSinceTai = taiNow;
             }
             _rejectedDeltaNs = 0;
             _offsetNs = newOffset;

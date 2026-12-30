@@ -130,6 +130,12 @@ TEST_CASE("the host's clock is set by 100 ms: followed at the second reading, 5 
         CHECK(cal.needsRecalibration(tai + 5'000'000'000ULL));
         CHECK(cal.calibrate(hw + 5'000'000'000ULL, tai + 5'000'000'000ULL).has_value());
         CHECK(cal.toTai(hw + 5'000'000'000ULL) == tai + 5'000'000'000ULL);
+        // The step is no drift.
+        for (std::uint64_t t = 10; t <= 80; t += 5)
+        {
+            cal.calibrate(hw + t * 1'000'000'000ULL, tai + t * 1'000'000'000ULL);
+            CHECK(cal.driftPpm() == 0.0);
+        }
     }
 }
 
