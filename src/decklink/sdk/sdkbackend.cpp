@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include <DeckLinkAPI.h>
@@ -1023,6 +1024,7 @@ namespace mxldl::dl
                 // (Quad 2: four pairs), the 8K Pro one for the card. Every
                 // sub-device's profile manager is asked; a pair already in
                 // the profile is left alone, so each group is set once.
+                _wantedProfile = profileId;
                 bool anyManager = false;
                 int changed = 0;
                 for (std::size_t i = 0; i < _subDevices.size(); ++i)
@@ -1039,20 +1041,34 @@ namespace mxldl::dl
                     {
                         return "sub-device " + std::to_string(i) + ": " + hresultMessage("IDeckLinkProfileManager::GetProfile", hr);
                     }
+                    // SetActive only starts the change. Its end is waited
+                    // for: until then the group refuses another SetActive
+                    // (E_ACCESSDENIED), also from its other sub-device.
+                    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    bool started = false;
                     bool active = false;
-                    if (profileObj->IsActive(&active) == S_OK && active)
+                    while (profileObj->IsActive(&active) != S_OK || !active)
                     {
-                        continue;
+                        if (!started)
+                        {
+                            hr = profileObj->SetActive();
+                            started = hr == S_OK;
+                            if (!started && hr != E_ACCESSDENIED)
+                            {
+                                return "sub-device " + std::to_string(i) + ": " + hresultMessage("IDeckLinkProfile::SetActive", hr);
+                            }
+                        }
+                        if (std::chrono::steady_clock::now() > deadline)
+                        {
+                            return "sub-device " + std::to_string(i) + ": the profile is not active after 5 s, " +
+                                   hresultMessage("IDeckLinkProfile::SetActive", hr);
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
                     }
-                    // Each group reports its switch (ProfileActivated); all
-                    // of them within this window are ours.
-                    _selfProfileUntil.store(std::chrono::steady_clock::now() + std::chrono::seconds(15));
-                    hr = profileObj->SetActive();
-                    if (hr != S_OK)
+                    if (started)
                     {
-                        return "sub-device " + std::to_string(i) + ": " + hresultMessage("IDeckLinkProfile::SetActive", hr);
+                        ++changed;
                     }
-                    ++changed;
                 }
                 if (!anyManager)
                 {
@@ -1097,9 +1113,15 @@ namespace mxldl::dl
                 return S_OK;
             }
 
-            HRESULT ProfileActivated(IDeckLinkProfile* /*activatedProfile*/) override
+            HRESULT ProfileActivated(IDeckLinkProfile* activatedProfile) override
             {
-                if (std::chrono::steady_clock::now() < _selfProfileUntil.load())
+                // Every sub-device of a group reports the change. The wanted
+                // profile is no harm, whoever set it.
+                int64_t id = 0;
+                ComPtr<IDeckLinkProfileAttributes> attrs;
+                if (activatedProfile != nullptr &&
+                    activatedProfile->QueryInterface(IID_IDeckLinkProfileAttributes, reinterpret_cast<void**>(attrs.receive())) == S_OK && attrs &&
+                    attrs->GetInt(BMDDeckLinkProfileID, &id) == S_OK && id == _wantedProfile)
                 {
                     log::info("profile_activated_self", {{"card", _displayName}});
                     return S_OK;
@@ -1136,8 +1158,8 @@ namespace mxldl::dl
             std::vector<std::unique_ptr<SdkSubDevice>> _subDevices;
             std::vector<ComPtr<IDeckLinkProfileManager>> _profileManagers;
             CardCallbacks _callbacks;
-            /// Until then, a ProfileActivated is one of our own switches.
-            std::atomic<std::chrono::steady_clock::time_point> _selfProfileUntil{};
+            /// MXL_DECKLINK_CARD_PROFILE as BMDProfileID; 0: not set.
+            std::atomic<int64_t> _wantedProfile{0};
             std::atomic<ULONG> _refCount{1};
         };
 
