@@ -64,6 +64,8 @@ namespace mxldl::channel
         _framesTotal = &metrics.counter("mxl_decklink_frames_total", "Frames processed", labels);
         _framesDropped = &metrics.counter("mxl_decklink_frames_dropped_total", "Frames dropped", labels);
         _signalLostTotal = &metrics.counter("mxl_decklink_signal_lost_total", "Signal loss events", labels);
+        _audioOnlyTotal = &metrics.counter("mxl_decklink_input_audio_without_picture_total",
+            "Audio packets the card delivered without a picture (no signal loss)", labels);
         _formatChangesTotal = &metrics.counter("mxl_decklink_format_changes_total", "Input format changes", labels);
         _reconnectTotal = &metrics.counter("mxl_decklink_reconnect_total", "Channel reconnect attempts", labels);
         _grainsCommitted = &metrics.counter("mxl_decklink_grains_committed_total", "MXL grains committed", labels);
@@ -570,6 +572,12 @@ namespace mxldl::channel
     {
         auto const callbackStart = util::taiNowNs();
 
+        if (video.audioOnly)
+        {
+            handleAudioOnly(audio);
+            return;
+        }
+
         // §3.6: signal loss → standby, no grain committed (ring gap).
         if (video.hasNoInputSource)
         {
@@ -707,32 +715,7 @@ namespace mxldl::channel
                 _nextAudioEndIndex += audio->sampleFrames;
                 keepAudioWithPicture(wanted, frameRate, audio->sampleFrames, dropPicture);
             }
-            // Samples that are too many are left out at the start of a packet.
-            auto const leftOut = std::min<std::size_t>(_audioSurplus, audio->sampleFrames);
-            _audioSurplus -= leftOut;
-            _nextAudioEndIndex -= leftOut;
-            auto const samples = audio->sampleFrames - leftOut;
-            auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
-            auto const sampleBytes = _cfg.audioSampleType == config::AudioSampleType::Int32 ? sizeof(std::int32_t) : sizeof(std::int16_t);
-            auto const* const pcm = static_cast<std::uint8_t const*>(audio->bytes) + leftOut * deckChannels * sampleBytes;
-            for (auto& afw : _audioFlows)
-            {
-                if (!afw.writer || samples == 0)
-                {
-                    continue;
-                }
-                auto const audioStatus = afw.writer->writeSamples(_nextAudioEndIndex, pcm, samples, deckChannels,
-                    afw.cfg.deckLinkChannels, _cfg.audioSampleType);
-                if (audioStatus != MXL_STATUS_OK)
-                {
-                    log::debug("audio_write_failed",
-                        {
-                            {"channel_index", _cfg.index},
-                            {"audio_flow_index", afw.cfg.index},
-                            {"status", static_cast<int>(audioStatus)},
-                        });
-                }
-            }
+            writeAudioPacket(*audio);
         }
 
         // ANC (§2.3): RFC 8331 grain aligned with the video grain index.
@@ -765,6 +748,70 @@ namespace mxldl::channel
         }
 
         _callbackDuration->observe(static_cast<double>(util::taiNowNs() - callbackStart) / 1e9);
+    }
+
+    void InputChannel::writeAudioPacket(dl::AudioPacketView const& audio)
+    {
+        // Samples that are too many are left out at the start of a packet.
+        auto const leftOut = std::min<std::size_t>(_audioSurplus, audio.sampleFrames);
+        _audioSurplus -= leftOut;
+        _nextAudioEndIndex -= leftOut;
+        auto const samples = audio.sampleFrames - leftOut;
+        auto const deckChannels = static_cast<std::size_t>(_cfg.audioChannelCount);
+        auto const sampleBytes = _cfg.audioSampleType == config::AudioSampleType::Int32 ? sizeof(std::int32_t) : sizeof(std::int16_t);
+        auto const* const pcm = static_cast<std::uint8_t const*>(audio.bytes) + leftOut * deckChannels * sampleBytes;
+        for (auto& afw : _audioFlows)
+        {
+            if (!afw.writer || samples == 0)
+            {
+                continue;
+            }
+            auto const audioStatus = afw.writer->writeSamples(_nextAudioEndIndex, pcm, samples, deckChannels,
+                afw.cfg.deckLinkChannels, _cfg.audioSampleType);
+            if (audioStatus != MXL_STATUS_OK)
+            {
+                log::debug("audio_write_failed",
+                    {
+                        {"channel_index", _cfg.index},
+                        {"audio_flow_index", afw.cfg.index},
+                        {"status", static_cast<int>(audioStatus)},
+                    });
+            }
+        }
+    }
+
+    void InputChannel::handleAudioOnly(dl::AudioPacketView const* audio)
+    {
+        _audioOnlyTotal->inc();
+        auto const now = util::taiNowNs();
+        if (_audioOnlyLogTai != 0 && now >= _audioOnlyLogTai && now - _audioOnlyLogTai < 1'000'000'000ULL)
+        {
+            ++_audioOnlyNotLogged;
+        }
+        else
+        {
+            log::warn("input_audio_without_picture",
+                {
+                    {"channel_index", _cfg.index},
+                    {"channel_label", _cfg.label},
+                    {"not_logged_before", _audioOnlyNotLogged},
+                    {"details", "the card delivered an audio packet alone: its picture comes later or is lost; the signal is there"},
+                });
+            _audioOnlyLogTai = now;
+            _audioOnlyNotLogged = 0;
+        }
+        if (audio == nullptr || _signalLossSinceTai.load() != 0 || !_writersValid.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        auto const lock = lockWriters();
+        util::Heartbeat::Running const running{_callbackHeartbeat};
+        // Only a picture starts a count; until then there is no place for it.
+        if (_timelineValid.load() && _audioIndexValid && !_audioFlows.empty())
+        {
+            _nextAudioEndIndex += audio->sampleFrames;
+            writeAudioPacket(*audio);
+        }
     }
 
     void InputChannel::countSlip(std::int64_t slip, std::uint64_t tai)

@@ -360,6 +360,12 @@ namespace mxldl::dl
                         collectAnc(videoFrame, view.ancPackets);
                     }
                 }
+                else if (audioPacket != nullptr)
+                {
+                    // SDK manual 2.5.10.1: "If video processing is not fast
+                    // enough, audio will still be delivered." The signal is there.
+                    view.audioOnly = true;
+                }
                 else
                 {
                     view.hasNoInputSource = true;
