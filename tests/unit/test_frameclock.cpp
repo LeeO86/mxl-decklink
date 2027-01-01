@@ -121,6 +121,8 @@ namespace
         bool audioComesLater = false; // the audio of a lost frame is in the next packet
         std::set<int> late; // frames with a timestamp 13 ms late
         std::set<int> withoutAudio; // the audio comes in the next packet
+        std::set<int> audioAlone; // the audio comes in a call of its own before its picture
+        std::set<int> onlyAudio; // the same, and the picture never comes
     };
 
     Result run(std::string const& modeName, double ppm, std::int64_t phaseNs, std::int64_t jitterNs, int seconds, Faults const& faults = {})
@@ -189,8 +191,21 @@ namespace
                 dl::AudioPacketView a;
                 a.bytes = samples.data();
                 a.sampleFrames = block + waiting;
-                bool const withAudio = !faults.withoutAudio.contains(n);
-                waiting = withAudio ? 0 : a.sampleFrames;
+                bool const alone = faults.audioAlone.contains(n) || faults.onlyAudio.contains(n);
+                if (alone)
+                {
+                    dl::VideoFrameView none;
+                    none.audioOnly = true;
+                    device.callbacks.onFrame(none, &a);
+                    delivered += static_cast<std::int64_t>(a.sampleFrames);
+                    CHECK(input.status().state.load() == channel::State::Healthy);
+                    if (faults.onlyAudio.contains(n))
+                    {
+                        continue;
+                    }
+                }
+                bool const withAudio = !alone && !faults.withoutAudio.contains(n);
+                waiting = withAudio || alone ? 0 : a.sampleFrames;
                 device.callbacks.onFrame(v, withAudio ? &a : nullptr);
                 if (withAudio)
                 {
@@ -441,6 +456,22 @@ TEST_CASE("one late timestamp costs a picture, but no audio")
     CHECK(r.empty == 2);
     CHECK(r.audioAtEnd == 0);
     CHECK(r.audioAdded == 0);
+}
+
+TEST_CASE("audio that the card delivers without a picture is no signal loss and is not lost")
+{
+    auto const r = run("HD720p50", 0, 5'000'000, 40'000, 10, {.audioAlone = {100, 101, 200}, .onlyAudio = {300}});
+    CHECK(r.lost == 0);
+    CHECK(r.empty == 1); // only the picture that never came
+    CHECK(r.audioMoved == 0);
+    CHECK(r.audioAtEnd == 0);
+    CHECK(r.audioAdded == 0);
+    CHECK(r.metrics.find("mxl_decklink_input_audio_without_picture_total{") != std::string::npos);
+    auto const value = [&](std::string const& name) {
+        return std::stoi(r.metrics.substr(r.metrics.find("} ", r.metrics.find(name + "{")) + 2));
+    };
+    CHECK(value("mxl_decklink_input_audio_without_picture_total") == 4);
+    CHECK(value("mxl_decklink_signal_lost_total") == 0);
 }
 
 TEST_CASE("a slip at a frame without an audio packet moves the audio too")

@@ -25,6 +25,7 @@ namespace mxldl::dl
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         bool hasNoInputSource = false; // bmdFrameHasNoInputSource
+        bool audioOnly = false; // the card delivered an audio packet without a picture: no signal loss
         bool hasHardwareTimestamp = false;
         std::uint64_t hardwareTimestampNs = 0; // nanosecond timescale
         std::vector<util::AncPacket> ancPackets; // filled only when requested
