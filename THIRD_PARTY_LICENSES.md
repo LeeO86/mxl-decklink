@@ -23,7 +23,7 @@ What the container image ships beside mxl-decklink itself (MIT, `LICENSE`). Writ
 | WebSocket++ (in nmos-cpp) | 0.8.2-4 | BSD-3-Clause | https://github.com/zaphoyd/websocketpp | `websocketpp` |
 | Boost headers (in nmos-cpp) | 1.83.0-2.1ubuntu3.2 | BSL-1.0 | https://www.boost.org | `boost` |
 | Vue (in the web UI) | 3.5.40 | MIT | https://github.com/vuejs/core | `vue` |
-| mxl-decklink | 1.0.8 | MIT | https://github.com/LeeO86/mxl-decklink | `mxl-decklink` |
+| mxl-decklink | 1.1.0 | MIT | https://github.com/LeeO86/mxl-decklink | `mxl-decklink` |
 
 ## Ubuntu packages
 
