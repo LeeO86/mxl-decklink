@@ -38,9 +38,13 @@ namespace mxldl::channel
         constexpr std::uint64_t kLateWindowNs = 10'000'000'000ULL;
         constexpr std::uint64_t kLateThreshold = 25;
 
-        // §2.4: a read in the completion callback leaves the card at least
-        // this much (or a quarter frame) before the frame is due.
-        constexpr std::uint64_t kScheduleMarginNs = 8'000'000ULL;
+        // §2.4: a read in the completion callback leaves one frame, at most
+        // kScheduleMarginMaxNs, before the frame is due, to copy it and for
+        // the card to take it. A real card dropped frames (bmdOutputFrameDropped)
+        // with 8 to 14 ms left. With a short preroll half of what the card
+        // holds, but not under kScheduleMarginMinNs.
+        constexpr std::uint64_t kScheduleMarginMinNs = 8'000'000ULL;
+        constexpr std::uint64_t kScheduleMarginMaxNs = 20'000'000ULL;
         // A completion call that comes within this of the previous callback's
         // return was queued behind it.
         constexpr std::uint64_t kHeldUpNs = 1'000'000ULL;
@@ -614,9 +618,9 @@ namespace mxldl::channel
             {
                 auto const periodNs = 1'000'000'000ULL * static_cast<std::uint64_t>(_mode.rateDenominator) / static_cast<std::uint64_t>(_mode.rateNumerator);
                 _periodNs = periodNs;
-                auto const marginNs = std::max<std::uint64_t>(kScheduleMarginNs, periodNs / 3);
-                _scheduleMarginNs = marginNs;
                 auto const ahead = static_cast<std::uint64_t>(_cfg.outputPrerollGrains > 1 ? _cfg.outputPrerollGrains - 1 : 0) * periodNs;
+                auto const marginNs = std::max<std::uint64_t>(kScheduleMarginMinNs, std::min<std::uint64_t>({periodNs, kScheduleMarginMaxNs, ahead / 2}));
+                _scheduleMarginNs = marginNs;
                 _frameWaitNs = std::min<std::uint64_t>(ahead > marginNs ? ahead - marginNs : 0, static_cast<std::uint64_t>(_cfg.readerTimeoutMs) * 1'000'000ULL);
             }
 

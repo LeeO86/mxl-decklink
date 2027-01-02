@@ -106,6 +106,7 @@ namespace
         std::uint64_t audioBlocks = 0;
         std::uint64_t audioBlocksWithSound = 0;
         std::uint64_t late = 0; // completions reported DisplayedLate
+        std::vector<double> leadMs; // how long before its time each frame was scheduled
         /// Stamped sources (kStampAt): the grain index of every scheduled
         /// frame, and per audio block the block number paired with the grain
         /// scheduled last (both modulo kStampModulo).
@@ -308,7 +309,9 @@ namespace
             bool late = false;
             if (_running)
             {
-                late = std::chrono::steady_clock::now() > _start + _period * static_cast<std::int64_t>(id - 1);
+                auto const lead = _start + _period * static_cast<std::int64_t>(id - 1) - std::chrono::steady_clock::now();
+                late = lead < std::chrono::steady_clock::duration::zero();
+                _played->leadMs.push_back(std::chrono::duration<double, std::milli>(lead).count());
             }
             _queue.emplace_back(id, late);
             return id;
@@ -1517,7 +1520,7 @@ TEST_CASE("a source whose latency grows keeps playing: the read position slips b
     auto const inSync = rig.played->avOffset(rig.played->pairCount() - 15);
     INFO("audio block - video grain at start: " << inSync);
 
-    // One grain later every 300 ms, up to 4 grains (80 ms, beyond the 35 ms
+    // One grain later every 300 ms, up to 4 grains (80 ms, beyond the 20 ms
     // the card lets a read wait).
     for (std::uint64_t offset = 1; offset <= 4; ++offset)
     {
@@ -1556,6 +1559,49 @@ TEST_CASE("a source whose latency grows keeps playing: the read position slips b
     out.stop();
     audio.reset();
     video.reset();
+}
+
+TEST_CASE("a card that runs faster than the source gets every frame in time: the wait for the source leaves it a frame")
+{
+    // Each grain comes a little later for such a card, until one frame is
+    // repeated and the wait starts again from short. With 8 ms left at the
+    // end of the longest waits a real card dropped about 20 frames each time
+    // (59.94 frames/s, 55 ppm fast). 1 % is a round in 1.7 to 2 s.
+    for (char const* name : {"HD720p50", "HD720p5994"})
+    {
+        CAPTURE(name);
+        Rig rig(name);
+        auto const mode = *config::lookupVideoMode(name);
+        rig.video.width = mode.width;
+        rig.video.height = mode.height;
+        rig.video.rateNumerator = mode.rateNumerator;
+        rig.video.rateDenominator = mode.rateDenominator;
+        rig.ch.videoModeName = mode.name;
+        rig.ch.videoMode = mode;
+        rig.played->cardSpeed = 1.01;
+        rig.played->deliveryLatencyUs = 2000;
+        auto video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+        std::this_thread::sleep_for(200ms);
+
+        channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+        out.start();
+        REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
+        std::this_thread::sleep_for(8s);
+        out.stop();
+
+        // The waits did grow to their end, and only one frame a round is repeated.
+        auto const repeated = rig.counter("mxl_decklink_frames_repeated_total", "reason", "source_late");
+        CHECK(repeated >= 1.0);
+        CHECK(repeated <= 8.0);
+        std::lock_guard const lock{rig.played->mutex};
+        auto const& lead = rig.played->leadMs;
+        REQUIRE(lead.size() >= 300);
+        auto const isShort = std::count_if(lead.begin(), lead.end(), [](double ms) { return ms < 14.0; });
+        MESSAGE(name << ": " << isShort << " of " << lead.size() << " frames less than 14 ms before their time, shortest " << *std::min_element(lead.begin(), lead.end()) << " ms, repeated " << repeated);
+        CHECK(isShort <= static_cast<std::ptrdiff_t>(lead.size() / 50)); // a busy test host
+        CHECK(rig.played->late == 0);
+        video.reset();
+    }
 }
 
 TEST_CASE("a burst of completions after an output-side delay skips no grain")
