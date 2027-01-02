@@ -248,6 +248,11 @@ namespace mxldl::config
                 }
             }
 
+            if (ch.direction == Direction::Input && ch.pixelFormat == PixelFormat::YUVA10)
+            {
+                fail(key("PIXEL_FORMAT") + ": 10BitYUVA is not possible for an input, no key is captured; use 10BitYUV");
+            }
+
             if (auto const v = env.get(key("ALLOW_FORMAT_CONVERSION")))
             {
                 ch.allowFormatConversion = parseBool(key("ALLOW_FORMAT_CONVERSION"), *v);

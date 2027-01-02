@@ -166,7 +166,7 @@ longer valid comes up with `master_enable` false (log
 
 ### What an instance writes and needs
 
-Each input writes one `video/v210` flow (`video/v210a` with fill and key), one
+Each input writes one `video/v210` flow, one
 `audio/float32` flow per `CHx_AFn_` block and, with `CHx_VIDEO_ANC_ENABLE`, one
 `video/smpte291` flow. A picture has the index of the start of its frame, and
 frame F carries the audio samples from F to F + 1. A frame is complete one

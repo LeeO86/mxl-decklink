@@ -143,6 +143,17 @@ TEST_CASE("8BitYUV requires ALLOW_FORMAT_CONVERSION (§3.3)")
     CHECK(cfg.channels[0].pixelFormat == config::PixelFormat::YUV8);
 }
 
+TEST_CASE("10BitYUVA is refused on an input: no key is captured (§3.3)")
+{
+    auto vars = minimalMultiChannel();
+    vars["CH0_PIXEL_FORMAT"] = "10BitYUVA";
+    CHECK_THROWS_WITH_AS(config::loadConfig(envOf(vars)), "CH0_PIXEL_FORMAT: 10BitYUVA is not possible for an input, no key is captured; use 10BitYUV",
+        config::ConfigError);
+    vars["CH0_DIRECTION"] = "output";
+    vars["CH0_VIDEO_MODE"] = "HD1080p50";
+    CHECK(config::loadConfig(envOf(vars)).channels[0].pixelFormat == config::PixelFormat::YUVA10);
+}
+
 TEST_CASE("RGB pixel formats are rejected (§3.3)")
 {
     auto vars = minimalMultiChannel();

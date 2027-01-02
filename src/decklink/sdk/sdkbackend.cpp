@@ -5,9 +5,11 @@
 // gracefully at startup when Desktop Video is absent.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include <DeckLinkAPI.h>
@@ -357,6 +359,12 @@ namespace mxldl::dl
                     {
                         collectAnc(videoFrame, view.ancPackets);
                     }
+                }
+                else if (audioPacket != nullptr)
+                {
+                    // SDK manual 2.5.10.1: "If video processing is not fast
+                    // enough, audio will still be delivered." The signal is there.
+                    view.audioOnly = true;
                 }
                 else
                 {
@@ -1009,18 +1017,6 @@ namespace mxldl::dl
 
             std::optional<std::string> applyProfile(config::CardProfile profile) override
             {
-                auto mgr = _subDevices.front()->raw().queryInterface<IDeckLinkProfileManager>(IID_IDeckLinkProfileManager);
-                if (!mgr)
-                {
-                    // §3.9: profile-less cards (DeckLink IP 100G) ignore the setting.
-                    log::info("card_profile_ignored",
-                        {
-                            {"card", _displayName},
-                            {"details", "card has no profile manager; MXL_DECKLINK_CARD_PROFILE ignored"},
-                        });
-                    return std::nullopt;
-                }
-
                 BMDProfileID profileId = bmdProfileOneSubDeviceFullDuplex;
                 switch (profile)
                 {
@@ -1030,27 +1026,76 @@ namespace mxldl::dl
                     case config::CardProfile::FourHalfDuplex: profileId = bmdProfileFourSubDevicesHalfDuplex; break;
                 }
 
-                ComPtr<IDeckLinkProfile> profileObj;
-                auto hr = mgr->GetProfile(profileId, profileObj.receive());
-                if (hr != S_OK || !profileObj)
+                // §3.9: Duo 2 and Quad 2 keep a profile per pair of sub-devices
+                // (Quad 2: four pairs), the 8K Pro one for the card. Every
+                // sub-device's profile manager is asked; a pair already in
+                // the profile is left alone, so each group is set once.
+                _wantedProfile = profileId;
+                bool anyManager = false;
+                int changed = 0;
+                for (std::size_t i = 0; i < _subDevices.size(); ++i)
                 {
-                    return hresultMessage("IDeckLinkProfileManager::GetProfile", hr);
+                    auto mgr = _subDevices[i]->raw().queryInterface<IDeckLinkProfileManager>(IID_IDeckLinkProfileManager);
+                    if (!mgr)
+                    {
+                        continue;
+                    }
+                    anyManager = true;
+                    ComPtr<IDeckLinkProfile> profileObj;
+                    auto hr = mgr->GetProfile(profileId, profileObj.receive());
+                    if (hr != S_OK || !profileObj)
+                    {
+                        return "sub-device " + std::to_string(i) + ": " + hresultMessage("IDeckLinkProfileManager::GetProfile", hr);
+                    }
+                    // SetActive only starts the change. Its end is waited
+                    // for: until then the group refuses another SetActive
+                    // (E_ACCESSDENIED), also from its other sub-device.
+                    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    bool started = false;
+                    bool active = false;
+                    while (!profileObj || profileObj->IsActive(&active) != S_OK || !active)
+                    {
+                        if (!started && profileObj)
+                        {
+                            hr = profileObj->SetActive();
+                            started = hr == S_OK;
+                            if (!started && hr != E_ACCESSDENIED)
+                            {
+                                return "sub-device " + std::to_string(i) + ": " + hresultMessage("IDeckLinkProfile::SetActive", hr);
+                            }
+                        }
+                        if (std::chrono::steady_clock::now() > deadline)
+                        {
+                            return "sub-device " + std::to_string(i) + ": the profile is not active after 5 s, " +
+                                   hresultMessage("IDeckLinkProfile::SetActive", hr);
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        // Fetched again: the manual does not say that an
+                        // object from before the change follows it.
+                        (void)mgr->GetProfile(profileId, profileObj.receive());
+                    }
+                    if (started)
+                    {
+                        ++changed;
+                    }
                 }
-                bool active = false;
-                if (profileObj->IsActive(&active) == S_OK && active)
+                if (!anyManager)
+                {
+                    // §3.9: profile-less cards (DeckLink IP 100G) ignore the setting.
+                    log::info("card_profile_ignored",
+                        {
+                            {"card", _displayName},
+                            {"details", "card has no profile manager; MXL_DECKLINK_CARD_PROFILE ignored"},
+                        });
+                    return std::nullopt;
+                }
+                if (changed == 0)
                 {
                     log::info("card_profile_already_active", {{"card", _displayName}, {"profile", config::profileName(profile)}});
                 }
                 else
                 {
-                    _selfProfileChange = true;
-                    hr = profileObj->SetActive();
-                    if (hr != S_OK)
-                    {
-                        _selfProfileChange = false;
-                        return hresultMessage("IDeckLinkProfile::SetActive", hr);
-                    }
-                    log::info("card_profile_applied", {{"card", _displayName}, {"profile", config::profileName(profile)}});
+                    log::info("card_profile_applied", {{"card", _displayName}, {"profile", config::profileName(profile)}, {"groups_changed", static_cast<std::uint64_t>(changed)}});
                 }
                 return std::nullopt;
             }
@@ -1077,9 +1122,15 @@ namespace mxldl::dl
                 return S_OK;
             }
 
-            HRESULT ProfileActivated(IDeckLinkProfile* /*activatedProfile*/) override
+            HRESULT ProfileActivated(IDeckLinkProfile* activatedProfile) override
             {
-                if (_selfProfileChange.exchange(false))
+                // Every sub-device of a group reports the change. The wanted
+                // profile is no harm, whoever set it.
+                int64_t id = 0;
+                ComPtr<IDeckLinkProfileAttributes> attrs;
+                if (activatedProfile != nullptr &&
+                    activatedProfile->QueryInterface(IID_IDeckLinkProfileAttributes, reinterpret_cast<void**>(attrs.receive())) == S_OK && attrs &&
+                    attrs->GetInt(BMDDeckLinkProfileID, &id) == S_OK && id == _wantedProfile)
                 {
                     log::info("profile_activated_self", {{"card", _displayName}});
                     return S_OK;
@@ -1116,7 +1167,8 @@ namespace mxldl::dl
             std::vector<std::unique_ptr<SdkSubDevice>> _subDevices;
             std::vector<ComPtr<IDeckLinkProfileManager>> _profileManagers;
             CardCallbacks _callbacks;
-            std::atomic<bool> _selfProfileChange{false};
+            /// MXL_DECKLINK_CARD_PROFILE as BMDProfileID; 0: not set.
+            std::atomic<int64_t> _wantedProfile{0};
             std::atomic<ULONG> _refCount{1};
         };
 

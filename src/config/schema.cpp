@@ -104,8 +104,8 @@ namespace mxldl::config
                     "'auto' (input format detection, inputs only) or an explicit mode (§3.2.1). "
                     "Another mode gives an input new video and ANC flow ids: connect its receivers again.",
                     false},
-                {"PIXEL_FORMAT", SettingKind::Channel, "enum", {"10BitYUV", "10BitYUVA", "8BitYUV"}, "10BitYUV", "DeckLink pixel format (§3.3).",
-                    false},
+                {"PIXEL_FORMAT", SettingKind::Channel, "enum", {"10BitYUV", "10BitYUVA", "8BitYUV"}, "10BitYUV",
+                    "DeckLink pixel format (§3.3). 10BitYUVA: outputs only.", false},
                 {"ALLOW_FORMAT_CONVERSION", SettingKind::Channel, "bool", {}, "false", "Permit 8-bit → v210 expansion (§3.3).", false},
                 {"VIDEO_ANC_ENABLE", SettingKind::Channel, "bool", {}, "false", "Create an additional video/smpte291 ANC flow.", false},
                 {"AUDIO_ENABLE", SettingKind::Channel, "bool", {}, "true", "Enable DeckLink audio and MXL audio flows.", false},

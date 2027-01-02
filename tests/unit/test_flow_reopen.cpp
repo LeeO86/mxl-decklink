@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <unistd.h>
@@ -105,6 +106,7 @@ namespace
         std::uint64_t audioBlocks = 0;
         std::uint64_t audioBlocksWithSound = 0;
         std::uint64_t late = 0; // completions reported DisplayedLate
+        std::vector<double> leadMs; // how long before its time each frame was scheduled
         /// Stamped sources (kStampAt): the grain index of every scheduled
         /// frame, and per audio block the block number paired with the grain
         /// scheduled last (both modulo kStampModulo).
@@ -121,6 +123,7 @@ namespace
         std::uint32_t audioSampleFrames = 0; // of the last audio block
         std::vector<std::uint32_t> audioBlockSizes; // sample frames of every audio block
         double cardSpeed = 1.0; // the card's clock against the host's
+        double startPhase = -1.0; // >= 0: the card starts this far into a frame of the TAI grid (0 to 1)
         /// At 50 frames/s, with stamped sources: the stream sample at which
         /// the card shows each frame (by grain) and plays each audio block.
         std::vector<std::pair<std::int64_t, std::int64_t>> shownAt;
@@ -306,7 +309,9 @@ namespace
             bool late = false;
             if (_running)
             {
-                late = std::chrono::steady_clock::now() > _start + _period * static_cast<std::int64_t>(id - 1);
+                auto const lead = _start + _period * static_cast<std::int64_t>(id - 1) - std::chrono::steady_clock::now();
+                late = lead < std::chrono::steady_clock::duration::zero();
+                _played->leadMs.push_back(std::chrono::duration<double, std::milli>(lead).count());
             }
             _queue.emplace_back(id, late);
             return id;
@@ -314,6 +319,11 @@ namespace
 
         std::optional<std::string> scheduleAudio(void const* pcm, std::uint32_t sampleFrames, std::int64_t streamSample, std::uint32_t& taken) override
         {
+            if (_stopped)
+            {
+                taken = 0; // a card whose audio output is off again
+                return "ScheduleAudioSamples failed: 0x80000009";
+            }
             taken = std::min(sampleFrames, _played->takeAudio.load());
             auto const n = static_cast<std::size_t>(sampleFrames) * static_cast<std::size_t>(_params.audioChannelCount);
             auto const* samples = static_cast<std::int32_t const*>(pcm);
@@ -360,6 +370,17 @@ namespace
         std::optional<std::string> startPlayback(std::int64_t, std::int64_t) override
         {
             auto const period = std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 * _params.mode.rateDenominator / _params.mode.rateNumerator / _played->cardSpeed));
+            if (_played->startPhase >= 0)
+            {
+                mxlRational const rate{_params.mode.rateNumerator, _params.mode.rateDenominator};
+                auto const now = ::mxlGetTime();
+                auto at = ::mxlIndexToTimestamp(&rate, ::mxlTimestampToIndex(&rate, now)) + static_cast<std::uint64_t>(_played->startPhase * static_cast<double>(period.count()));
+                while (at < now)
+                {
+                    at += static_cast<std::uint64_t>(period.count());
+                }
+                std::this_thread::sleep_for(std::chrono::nanoseconds(at - now));
+            }
             {
                 std::lock_guard const lock{_played->mutex};
                 _period = period;
@@ -412,6 +433,7 @@ namespace
 
         void stopPlayback() override
         {
+            _stopped = true;
             _running = false;
             if (_ticker.joinable())
             {
@@ -489,6 +511,7 @@ namespace
         std::chrono::nanoseconds _period{0};
         std::uint64_t _nextId = 1;
         std::atomic<bool> _running{false};
+        std::atomic<bool> _stopped{false};
         std::thread _ticker;
     };
 
@@ -788,7 +811,7 @@ namespace
                     {
                         for (std::uint64_t i = 0; i < count; ++i)
                         {
-                            auto const stamp = static_cast<std::int32_t>(((_last + i) / 960 % kStampModulo) << 16);
+                            auto const stamp = static_cast<std::int32_t>(((_last + i) / 960 % kStampModulo) << 16 | 0x100); // never 0: that is silence
                             _pcm[2 * i] = stamp;
                             _pcm[2 * i + 1] = stamp;
                         }
@@ -796,11 +819,13 @@ namespace
                     int const map[] = {0, 1};
                     (void)_writer.writeSamples(_last + count, _pcm.data(), static_cast<std::size_t>(count), 2, map, config::AudioSampleType::Int32);
                     _last += count;
+                    std::this_thread::sleep_for(std::chrono::microseconds(blockGapUs));
                 }
             })
         {}
 
         std::atomic<bool> paused{false};
+        std::atomic<int> blockGapUs{0}; // pause after each block, also when it writes several to catch up
 
     private:
         std::uint64_t _block;
@@ -1495,7 +1520,7 @@ TEST_CASE("a source whose latency grows keeps playing: the read position slips b
     auto const inSync = rig.played->avOffset(rig.played->pairCount() - 15);
     INFO("audio block - video grain at start: " << inSync);
 
-    // One grain later every 300 ms, up to 4 grains (80 ms, beyond the 35 ms
+    // One grain later every 300 ms, up to 4 grains (80 ms, beyond the 20 ms
     // the card lets a read wait).
     for (std::uint64_t offset = 1; offset <= 4; ++offset)
     {
@@ -1534,6 +1559,49 @@ TEST_CASE("a source whose latency grows keeps playing: the read position slips b
     out.stop();
     audio.reset();
     video.reset();
+}
+
+TEST_CASE("a card that runs faster than the source gets every frame in time: the wait for the source leaves it a frame")
+{
+    // Each grain comes a little later for such a card, until one frame is
+    // repeated and the wait starts again from short. With 8 ms left at the
+    // end of the longest waits a real card dropped about 20 frames each time
+    // (59.94 frames/s, 55 ppm fast). 1 % is a round in 1.7 to 2 s.
+    for (char const* name : {"HD720p50", "HD720p5994"})
+    {
+        CAPTURE(name);
+        Rig rig(name);
+        auto const mode = *config::lookupVideoMode(name);
+        rig.video.width = mode.width;
+        rig.video.height = mode.height;
+        rig.video.rateNumerator = mode.rateNumerator;
+        rig.video.rateDenominator = mode.rateDenominator;
+        rig.ch.videoModeName = mode.name;
+        rig.ch.videoMode = mode;
+        rig.played->cardSpeed = 1.01;
+        rig.played->deliveryLatencyUs = 2000;
+        auto video = std::make_unique<VideoSource>(*rig.domain, rig.video, kGen1);
+        std::this_thread::sleep_for(200ms);
+
+        channel::OutputChannel out(rig.global, rig.ch, *rig.sub, *rig.domain, rig.metrics, "test");
+        out.start();
+        REQUIRE(waitUntil([&] { return out.status().state.load() == channel::State::Healthy; }, 3s));
+        std::this_thread::sleep_for(8s);
+        out.stop();
+
+        // The waits did grow to their end, and only one frame a round is repeated.
+        auto const repeated = rig.counter("mxl_decklink_frames_repeated_total", "reason", "source_late");
+        CHECK(repeated >= 1.0);
+        CHECK(repeated <= 8.0);
+        std::lock_guard const lock{rig.played->mutex};
+        auto const& lead = rig.played->leadMs;
+        REQUIRE(lead.size() >= 300);
+        auto const isShort = std::count_if(lead.begin(), lead.end(), [](double ms) { return ms < 14.0; });
+        MESSAGE(name << ": " << isShort << " of " << lead.size() << " frames less than 14 ms before their time, shortest " << *std::min_element(lead.begin(), lead.end()) << " ms, repeated " << repeated);
+        CHECK(isShort <= static_cast<std::ptrdiff_t>(lead.size() / 50)); // a busy test host
+        CHECK(rig.played->late == 0);
+        video.reset();
+    }
 }
 
 TEST_CASE("a burst of completions after an output-side delay skips no grain")
@@ -1823,7 +1891,7 @@ namespace
         std::unique_ptr<AudioSource> audio;
         std::unique_ptr<channel::OutputChannel> out;
 
-        LateAudio(char const* modeName, std::uint64_t lagMs, std::uint64_t block, double cardSpeed = 1.0)
+        LateAudio(char const* modeName, std::uint64_t lagMs, std::uint64_t block, double cardSpeed = 1.0, double startPhase = -1.0)
             : mode(*config::lookupVideoMode(modeName))
         {
             rig.video.width = mode.width;
@@ -1835,6 +1903,7 @@ namespace
             rig.ch.videoModeName = mode.name;
             rig.ch.videoMode = mode;
             rig.played->cardSpeed = cardSpeed;
+            rig.played->startPhase = startPhase;
             rig.withAudio();
             if (mode.interlaced)
             {
@@ -1925,6 +1994,15 @@ TEST_CASE("audio later than its picture always has sound: in sync as far as the 
         LateAudio t(c.mode.c_str(), c.lagMs, c.block);
         REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
         std::this_thread::sleep_for(2500ms);
+        if (auto was = t.behind(); was != 0)
+        {
+            // Sound in large blocks goes late in two steps, 0.5 s apart.
+            REQUIRE(waitUntil([&] {
+                std::this_thread::sleep_for(1s);
+                auto const before = std::exchange(was, t.behind());
+                return before == was;
+            }, 8s));
+        }
         auto const blocks = t.rig.played->blocks();
         auto const silent = t.rig.played->silentBlocks();
         auto const pairs = t.rig.played->pairCount();
@@ -1994,15 +2072,20 @@ TEST_CASE("audio at the limit does not switch between in sync and late while the
 
 TEST_CASE("audio that was too late is in sync again once it comes in time")
 {
-    for (std::string const mode : {"HD720p50", "HD1080p25"})
+    // The card starts just after the source's next picture (at 0.5): then it
+    // always sees the audio as far behind the picture as it gets, half a
+    // frame. The source's audio is in time, or 5 ms late.
+    for (auto const& [mode, late] : std::vector<std::pair<std::string, std::uint64_t>>{
+             {"HD720p50", 0}, {"HD1080p25", 0}, {"HD1080p25", 240}, {"HD1080p2997", 240}, {"HD1080p2398", 240}, {"HD1080i50", 240}})
     {
         CAPTURE(mode);
+        CAPTURE(late);
         LogCapture logs;
-        LateAudio t(mode.c_str(), 180, 0);
+        LateAudio t(mode.c_str(), 180, 0, 1.0, 0.54);
         REQUIRE(waitUntil([&] { return logs.of("audio_too_late").size() == 1; }, 8s)); // once the distance is settled
         CHECK(t.behind() > 0);
-        t.audio->lag = 0;
-        CHECK(waitUntil([&] { return t.behind() == 0; }, 5s));
+        t.audio->lag = late;
+        CHECK(waitUntil([&] { return t.behind() == 0; }, 10s)); // a held-up host needs a window more
         std::this_thread::sleep_for(500ms);
         auto const pairs = t.rig.played->pairCount();
         auto const missing = t.missing();
@@ -2021,7 +2104,10 @@ TEST_CASE("audio that only stops is not called too late, and is in sync when it 
         CAPTURE(mode);
         LogCapture logs;
         // 1 % off: it stops at every phase between card and source.
+        // Back again it writes the 100 ms it held back block by block, for
+        // about 10 ms: a read in between finds only a part.
         LateAudio t(mode.c_str(), 0, 0, 1.01);
+        t.audio->blockGapUs = 1000;
         REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
         for (int i = 0; i < 12; ++i)
         {
@@ -2070,6 +2156,23 @@ TEST_CASE("the frame after a jump to the source's newest picture has its sound; 
     out.stop();
     audio.reset();
     video.reset();
+}
+
+TEST_CASE("an output that stops while a frame waits for its audio does not call that a fault")
+{
+    for (int round = 0; round < 8; ++round)
+    {
+        CAPTURE(round);
+        LogCapture logs;
+        LateAudio t("HD720p50", 0, 0);
+        REQUIRE(waitUntil([&] { return t.out->status().state.load() == channel::State::Healthy; }, 4s));
+        std::this_thread::sleep_for(500ms);
+        t.audio->paused = true; // a completion callback waits for it
+        std::this_thread::sleep_for(20ms + round * 3ms);
+        t.out->stop();
+        CHECK(logs.of("audio_schedule_failed").empty());
+        CHECK(t.rig.counter("mxl_decklink_audio_samples_not_taken_total") == 0);
+    }
 }
 
 TEST_CASE("the supervisor gets its turn while every frame waits for its audio")

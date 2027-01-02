@@ -66,6 +66,12 @@ namespace mxldl::util
                 }
                 index = slipped;
             }
+            if (index < *_last && *_last - index <= static_cast<std::uint64_t>(1'000'000'000LL / period))
+            {
+                // The host's clock was set back: this picture goes, until the
+                // time is there again. More than a second is not waited for.
+                return {*_last, -1};
+            }
             _usual += (after(index) - _usual) / 16; // follows the drift, not the jitter
             _last = index;
             return {*_last, static_cast<std::int64_t>(*_last - expected)};

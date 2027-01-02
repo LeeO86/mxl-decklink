@@ -94,6 +94,10 @@ namespace mxldl::channel
         bool bringUp();
         void tearDownStreaming();
         void handleFrame(dl::VideoFrameView const& video, dl::AudioPacketView const* audio);
+        /// An audio packet that the card delivered without a picture (§3.6).
+        void handleAudioOnly(dl::AudioPacketView const* audio);
+        /// Writes a packet that ends at _nextAudioEndIndex to every flow.
+        void writeAudioPacket(dl::AudioPacketView const& audio);
         void countSlip(std::int64_t slip, std::uint64_t tai);
         /// Moves the audio when it has been off `wanted`, where it ends for its
         /// picture, for a second; with a picture that was dropped at once.
@@ -172,6 +176,8 @@ namespace mxldl::channel
 
         std::uint64_t _slipLogTai = 0; // last input_frame_slip line; 0 = none
         std::uint64_t _slipsNotLogged = 0;
+        std::uint64_t _audioOnlyLogTai = 0; // last input_audio_without_picture line; 0 = none
+        std::uint64_t _audioOnlyNotLogged = 0;
 
         // Conversion scratch (8-bit expansion, §3.3).
         std::vector<std::uint8_t> _conversionBuffer;
@@ -195,6 +201,7 @@ namespace mxldl::channel
         ops::Counter* _framesTotal = nullptr;
         ops::Counter* _framesDropped = nullptr;
         ops::Counter* _signalLostTotal = nullptr;
+        ops::Counter* _audioOnlyTotal = nullptr;
         ops::Counter* _formatChangesTotal = nullptr;
         ops::Counter* _reconnectTotal = nullptr;
         ops::Counter* _grainsCommitted = nullptr;
@@ -202,6 +209,7 @@ namespace mxldl::channel
         ops::Gauge* _stateGauge = nullptr;
         ops::Gauge* _realtimeActive = nullptr;
         ops::Gauge* _signalLockGauge = nullptr;
+        ops::Gauge* _hwClockDrift = nullptr;
         ops::Gauge* _headIndexGauge = nullptr;
         ops::Gauge* _flowWriterActive = nullptr;
         ops::Gauge* _videoSenderEnabled = nullptr;

@@ -29,7 +29,7 @@ namespace mxldl::util
         , _maxStepNs(maxStepNs)
     {}
 
-    std::optional<std::int64_t> HardwareClockCalibrator::calibrate(std::uint64_t hardwareNowNs, std::uint64_t taiNow)
+    std::optional<std::int64_t> HardwareClockCalibrator::calibrate(std::uint64_t hardwareNowNs, std::uint64_t taiNow, int channelIndex)
     {
         std::lock_guard const lock{_mutex};
         auto const newOffset = static_cast<std::int64_t>(taiNow) - static_cast<std::int64_t>(hardwareNowNs);
@@ -47,6 +47,7 @@ namespace mxldl::util
                 // non-genlocked systems; warn instead of stepping timestamps.
                 log::warn("hw_clock_recalibration_rejected",
                     {
+                        {"channel_index", channelIndex},
                         {"delta_ns", delta},
                         {"max_step_ns", _maxStepNs},
                     });
@@ -58,18 +59,33 @@ namespace mxldl::util
             {
                 log::warn("hw_clock_recalibration_stepped",
                     {
+                        {"channel_index", channelIndex},
                         {"delta_ns", delta},
                         {"max_step_ns", _maxStepNs},
                     });
+                // The step is no drift: measure anew from here.
+                _driftOffsetNs = newOffset;
+                _driftSinceTai = taiNow;
             }
             _rejectedDeltaNs = 0;
             _offsetNs = newOffset;
             _lastCalibrationTai = taiNow;
+            if (auto const elapsed = static_cast<std::int64_t>(taiNow - _driftSinceTai); elapsed < 0 || elapsed >= 60'000'000'000LL)
+            {
+                if (elapsed > 0)
+                {
+                    _driftPpm = static_cast<double>(newOffset - _driftOffsetNs) / static_cast<double>(elapsed) * 1e6;
+                }
+                _driftOffsetNs = newOffset;
+                _driftSinceTai = taiNow;
+            }
             return delta;
         }
         _offsetNs = newOffset;
         _calibrated = true;
         _lastCalibrationTai = taiNow;
+        _driftOffsetNs = newOffset;
+        _driftSinceTai = taiNow;
         return newOffset;
     }
 
@@ -87,6 +103,12 @@ namespace mxldl::util
             return true;
         }
         return taiNow - _lastCalibrationTai >= _recalibrationIntervalNs;
+    }
+
+    double HardwareClockCalibrator::driftPpm() const
+    {
+        std::lock_guard const lock{_mutex};
+        return _driftPpm;
     }
 
     std::uint64_t HardwareClockCalibrator::toTai(std::uint64_t hardwareTimestampNs) const
